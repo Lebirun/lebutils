@@ -1,119 +1,124 @@
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include "cu.h"
 
-static void cu_expand(const char *in) {
-    const char *p;
-    char name[64];
-    unsigned int ni;
-    const char *val;
+static void expand(char *text) {
+    char *start, saved;
+    const char *value;
+    int brace;
 
-    p = in;
+    while (*text) {
+        if (*text != '$') {
+            putchar(*text++);
+            continue;
+        }
+        text++;
+        if (*text == '$') {
+            putchar(*text++);
+            continue;
+        }
+        brace = *text == '{';
+        if (brace) text++;
+        start = text;
+        if (brace) {
+            while (*text && *text != '}') text++;
+            if (!*text) {
+                fputs(start - 2, stdout);
+                return;
+            }
+        } else {
+            while (isalnum((unsigned char)*text) || *text == '_') text++;
+            if (start == text) {
+                putchar('$');
+                continue;
+            }
+        }
+        saved = *text;
+        *text = '\0';
+        value = getenv(start);
+        *text = saved;
+        if (brace) text++;
+        if (value) fputs(value, stdout);
+    }
+}
+
+static int escapes(const char *p) {
+    const char *keys, *pos;
+    int base, count, value, digit;
+
+    keys = "abefnrtv\\";
     while (*p) {
-        if (*p != '$') {
+        if (*p != '\\' || !p[1]) {
             putchar(*p++);
             continue;
         }
         p++;
-        if (*p == '{') {
-            p++;
-            ni = 0;
-            while (*p && *p != '}' && ni + 1 < sizeof(name)) name[ni++] = *p++;
-            name[ni] = '\0';
-            if (*p == '}') p++;
-            val = getenv(name);
-            if (val) fputs(val, stdout);
-            continue;
+        if (*p == 'c') return 1;
+        pos = strchr(keys, *p);
+        if (pos) putchar("\a\b\033\f\n\r\t\v\\"[pos - keys]);
+        else if (*p == '0' || (*p == 'x' && isxdigit((unsigned char)p[1]))) {
+            base = *p == '0' ? 8 : 16;
+            count = base == 8 ? 3 : 2;
+            value = 0;
+            while (count-- && isxdigit((unsigned char)p[1])) {
+                digit = tolower((unsigned char)p[1]);
+                digit = digit >= 'a' ? digit - 'a' + 10 : digit - '0';
+                if (digit >= base) break;
+                value = value * base + digit;
+                p++;
+            }
+            putchar(value & 255);
+        } else {
+            putchar('\\');
+            putchar(*p);
         }
-        if (*p == '$') {
-            putchar('$');
-            p++;
-            continue;
-        }
-        ni = 0;
-        while (*p && ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_') && ni + 1 < sizeof(name)) {
-            name[ni++] = *p++;
-        }
-        name[ni] = '\0';
-        if (ni == 0) {
-            putchar('$');
-            continue;
-        }
-        val = getenv(name);
-        if (val) fputs(val, stdout);
+        p++;
     }
+    return 0;
 }
 
 int cmd_echo(int argc, char **argv) {
-    int no_newline, interpret_escapes, first_arg, printed;
-    int i;
-    int valid_flag;
+    int newline, interpret, i, start;
     const char *p;
 
+    if (argc == 2 && !strcmp(argv[1], "--help")) {
+        puts("Usage: echo [-neE] [STRING]...\n"
+             "Print the strings separated by spaces.\n"
+             "\n"
+             "  -n      Omit the final newline\n"
+             "  -e      Interpret backslash escapes\n"
+             "  -E      Print backslashes literally (default)\n"
+             "  --help  Show this help when used alone\n"
+             "\n"
+             "Escapes: \\a \\b \\e \\f \\n \\r \\t \\v \\\\ \\0NNN (octal) \\xHH (hex)\n"
+             "Use \\c to stop output immediately.");
+        return 0;
+    }
+    newline = 1;
+    interpret = 0;
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0) {
-            puts("Usage: echo [-ne] [STRING]...");
-            puts("Display a line of text.");
-            puts("");
-            puts("  -n   do not output the trailing newline");
-            puts("  -e   interpret backslash escapes");
-            puts("  --help  display this help and exit");
-            return 0;
+        p = argv[i];
+        if (!strcmp(p, "--")) {
+            i++;
+            break;
+        }
+        if (*p++ != '-' || !*p || p[strspn(p, "neE")]) break;
+        for (; *p; p++) {
+            if (*p == 'n') newline = 0;
+            else interpret = *p == 'e';
         }
     }
-
-    no_newline = 0;
-    interpret_escapes = 0;
-    first_arg = 1;
-
-    for (i = 1; i < argc; i++) {
-        if (argv[i][0] == '-' && first_arg) {
-            valid_flag = 1;
-            for (p = argv[i] + 1; *p; p++) {
-                if (*p == 'n') no_newline = 1;
-                else if (*p == 'e') interpret_escapes = 1;
-                else { valid_flag = 0; break; }
-            }
-            if (valid_flag && argv[i][1]) continue;
+    start = i;
+    for (; i < argc; i++) {
+        if (i != start) putchar(' ');
+        if (!interpret) expand(argv[i]);
+        else if (escapes(argv[i])) {
+            newline = 0;
+            break;
         }
-        first_arg = 0;
     }
-
-    first_arg = 1;
-    printed = 0;
-    for (i = 1; i < argc; i++) {
-        if (argv[i][0] == '-' && first_arg) {
-            valid_flag = 1;
-            for (p = argv[i] + 1; *p; p++) {
-                if (*p != 'n' && *p != 'e') { valid_flag = 0; break; }
-            }
-            if (valid_flag && argv[i][1]) continue;
-        }
-        first_arg = 0;
-        if (printed) putchar(' ');
-        if (argv[i]) {
-            if (interpret_escapes) {
-                for (p = argv[i]; *p; p++) {
-                    if (*p == '\\' && *(p + 1)) {
-                        p++;
-                        switch (*p) {
-                            case 'n': putchar('\n'); break;
-                            case 't': putchar('\t'); break;
-                            case 'r': putchar('\r'); break;
-                            case '\\': putchar('\\'); break;
-                            default: putchar('\\'); putchar(*p); break;
-                        }
-                    } else {
-                        putchar(*p);
-                    }
-                }
-            } else {
-                cu_expand(argv[i]);
-            }
-        }
-        printed = 1;
-    }
-    if (!no_newline) putchar('\n');
-    return 0;
+    if (newline) putchar('\n');
+    return fflush(stdout) || ferror(stdout);
 }

@@ -11,14 +11,20 @@ const char cu_name_lebu[] __attribute__((section(".text.hot.user"))) = "lebu";
 const char cu_name_lebu_bin[] __attribute__((section(".text.hot.user"))) = "lebu.bin";
 const char cu_option_help[] __attribute__((section(".text.hot.user"))) = "--help";
 const char cu_option_help_short[] __attribute__((section(".text.hot.user"))) = "-h";
+#ifdef CONFIG_CMD_ECHO
 static const char cu_name_echo[] __attribute__((section(".text.hot.user"))) = "echo";
+#endif
+#ifdef CONFIG_CMD_PWD
 static const char cu_name_pwd[] __attribute__((section(".text.hot.user"))) = "pwd";
+#endif
+#ifdef CONFIG_CMD_LS
 static const char cu_name_ls[] __attribute__((section(".text.hot.user"))) = "ls";
+#endif
+#ifdef CONFIG_CMD_CAT
 static const char cu_name_cat[] __attribute__((section(".text.hot.user"))) = "cat";
+#endif
 #ifdef CONFIG_CMD_FREE
 static const char cu_name_free[] __attribute__((section(".text.hot.user"))) = "free";
-static const struct cu_cmd cu_free_cmd
-    __attribute__((section(".text.hot.user"))) = {cu_name_free, cmd_free};
 #endif
 
 static const struct cu_cmd cu_hot_cmds[]
@@ -34,6 +40,9 @@ static const struct cu_cmd cu_hot_cmds[]
 #endif
 #ifdef CONFIG_CMD_CAT
     {cu_name_cat, cmd_cat},
+#endif
+#ifdef CONFIG_CMD_FREE
+    {cu_name_free, cmd_free},
 #endif
     {NULL, NULL}
 };
@@ -207,6 +216,9 @@ static const struct cu_cmd cu_cmds[] = {
 #ifdef CONFIG_CMD_WC
     {"wc", cmd_wc},
 #endif
+#ifdef CONFIG_CMD_TEE
+    {"tee", cmd_tee},
+#endif
 #ifdef CONFIG_CMD_CHROOT
     {"chroot", cmd_chroot},
 #endif
@@ -230,9 +242,6 @@ static const struct cu_cmd *cu_find(const char *name) {
             return &cu_hot_cmds[i];
         }
     }
-#ifdef CONFIG_CMD_FREE
-    if (strcmp(cu_free_cmd.name, name) == 0) return &cu_free_cmd;
-#endif
     for (i = 0; i < CU_CMD_COUNT; i++) {
         if (cu_cmds[i].name && strcmp(cu_cmds[i].name, name) == 0) {
             return &cu_cmds[i];
@@ -242,27 +251,23 @@ static const struct cu_cmd *cu_find(const char *name) {
 }
 
 void cu_print_commands(void) {
-    unsigned int i;
-    int first;
+    const char *name;
+    size_t i, width, length;
 
-    if (CU_HOT_CMD_COUNT == 0 && CU_CMD_COUNT == 0) {
-        puts("(no commands enabled)");
-        return;
-    }
-    first = 1;
-    for (i = 0; i < CU_HOT_CMD_COUNT; i++) {
-        if (!first) putchar(' ');
-        printf("%s", cu_hot_cmds[i].name);
-        first = 0;
-    }
-    for (i = 0; i < CU_CMD_COUNT; i++) {
-        if (cu_cmds[i].name) {
-            if (!first) putchar(' ');
-            printf("%s", cu_cmds[i].name);
-            first = 0;
+    width = 0;
+    for (i = 0; i < CU_HOT_CMD_COUNT + CU_CMD_COUNT; i++) {
+        name = i < CU_HOT_CMD_COUNT ? cu_hot_cmds[i].name : cu_cmds[i - CU_HOT_CMD_COUNT].name;
+        if (!name) continue;
+        length = strlen(name);
+        if (width && width + length + 2 > 78) {
+            putchar('\n');
+            width = 0;
         }
+        printf("  %s", name);
+        width += length + 2;
     }
-    putchar('\n');
+    if (!width) puts("(no commands enabled)");
+    else putchar('\n');
 }
 
 int cu_dispatch_as(const char *applet, int argc, char **argv) {

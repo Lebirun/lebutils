@@ -24,9 +24,17 @@ static int tr_push(struct tr_set *t, int c, size_t count) {
     unsigned char *p;
     size_t cap;
 
+    if (!count) return 0;
+    if (count > SIZE_MAX - t->n) return -1;
     if (t->n + count > t->cap) {
         cap = t->cap ? t->cap : 64;
-        while (cap < t->n + count) cap *= 2;
+        while (cap < t->n + count) {
+            if (cap > SIZE_MAX / 2) {
+                fprintf(stderr, "tr: repetition too large\n");
+                return -1;
+            }
+            cap *= 2;
+        }
         p = realloc(t->c, cap);
         if (!p) {
             fprintf(stderr, "tr: out of memory\n");
@@ -144,25 +152,33 @@ int cmd_tr(int argc, char **argv) {
             break;
         }
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: tr [-cdst] SET1 [SET2]");
-            puts("Translate, squeeze and/or delete characters from standard input.");
-            puts("");
-            puts("  -c, -C  use the complement of SET1");
-            puts("  -d      delete characters in SET1");
-            puts("  -s      squeeze repeated characters in the last SET into one");
-            puts("  -t      truncate SET1 to the length of SET2");
-            puts("");
-            puts("SETs are specified as strings of characters:");
-            puts("  \\NNN, \\\\, \\a, \\b, \\f, \\n, \\r, \\t, \\v  escapes");
-            puts("  CHAR1-CHAR2   all characters from CHAR1 to CHAR2");
-            puts("  [CHAR*]       in SET2, copies of CHAR until length of SET1");
-            puts("  [CHAR*REPEAT] REPEAT copies of CHAR (octal if starting with 0)");
-            puts("  [:CLASS:]     alnum alpha blank cntrl digit graph lower print");
-            puts("                punct space upper xdigit");
-            puts("  [=CHAR=]      the character CHAR");
+            puts("Usage: tr [OPTIONS] SET1 SET2\n"
+                 "       tr -d SET1 | tr -s SET1 | tr -ds SET1 SET2\n"
+                 "Translate characters from SET1 to SET2 while copying standard input to output.\n"
+                 "\n"
+                 "  -c, -C, --complement   Use all characters outside SET1\n"
+                 "  -d, --delete           Remove characters in SET1\n"
+                 "  -s, --squeeze-repeats  Collapse runs of a character in the last set\n"
+                 "  -t, --truncate-set1    Trim SET1 to the length of SET2\n"
+                 "  -h, --help             Show this help\n"
+                 "\n"
+                 "Sets\n"
+                 "  CHAR1-CHAR2    Range of characters, such as a-z\n"
+                 "  [CHAR*]        Repeat CHAR in SET2 until it matches the length of SET1\n"
+                 "  [CHAR*COUNT]   Repeat CHAR COUNT times (leading 0 means octal)\n"
+                 "  [=CHAR=]       The character CHAR\n"
+                 "  [:CLASS:]      alnum alpha blank cntrl digit graph lower print\n"
+                 "                 punct space upper xdigit\n"
+                 "  Escapes        \\NNN \\\\ \\a \\b \\f \\n \\r \\t \\v\n"
+                 "\n"
+                 "Example: tr '[:lower:]' '[:upper:]'");
             return 0;
         }
-        for (p = argv[i] + 1; *p; p++) {
+        if (!strcmp(argv[i], "--complement")) comp = 1;
+        else if (!strcmp(argv[i], "--delete")) del_mode = 1;
+        else if (!strcmp(argv[i], "--squeeze-repeats")) sq_mode = 1;
+        else if (!strcmp(argv[i], "--truncate-set1")) trunc = 1;
+        else for (p = argv[i] + 1; *p; p++) {
             if (*p == 'c' || *p == 'C') comp = 1;
             else if (*p == 'd') del_mode = 1;
             else if (*p == 's') sq_mode = 1;
@@ -244,7 +260,8 @@ int cmd_tr(int argc, char **argv) {
             last = c;
         }
     }
-    rc = 0;
+    rc = ferror(stdin) || fflush(stdout) || ferror(stdout);
+    if (rc) fprintf(stderr, "tr: input or output error\n");
 out:
     free(a.c);
     free(b.c);

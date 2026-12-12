@@ -209,6 +209,9 @@ int cmd_tr(int argc, char **argv);
 #ifdef CONFIG_CMD_WC
 int cmd_wc(int argc, char **argv);
 #endif
+#ifdef CONFIG_CMD_TEE
+int cmd_tee(int argc, char **argv);
+#endif
 #ifdef CONFIG_CMD_CHROOT
 int cmd_chroot(int argc, char **argv);
 #endif
@@ -219,7 +222,15 @@ int cmd_uptime(int argc, char **argv);
 int cmd_su(int argc, char **argv);
 #endif
 
+char *cu_join(const char *dir, const char *name);
+char *cu_readlink(const char *path);
+int cu_replace_link(const char *src, const char *dst, int symbolic);
+int cu_update_record(const char *path, const char *name, const char *hash);
+int cu_remove_tree(const char *path);
+int cu_output_is_input(int fd);
+int cu_confirm(const char *action, const char *path);
+int cu_targets(const char *cmd, int count, char **args, const char *dir, int direct, int (*apply)(const char *, const char *));
 const char *cu_basename(const char *path);
-int cu_path_abs(const char *in, char *out, unsigned int outsz);
+char *cu_path_abs(const char *in);
 
 #endif

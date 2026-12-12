@@ -23,18 +23,21 @@ int cmd_uptime(int argc, char **argv) {
     time_t now;
     unsigned long up, d, h, m;
     const char *sep;
-    int pretty, i;
+    int pretty, since, i;
 
-    pretty = 0;
+    pretty = since = 0;
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: uptime [-p]");
-            puts("Show how long the system has been running.");
-            puts("");
-            puts("  -p, --pretty  show uptime in pretty format");
+            puts("Usage: uptime [-p|-s]\n"
+                 "Show how long the system has been running.\n"
+                 "\n"
+                 "  -p, --pretty  Spell out the elapsed time in words\n"
+                 "  -s, --since   Print the boot time\n"
+                 "  -h, --help    Show this help");
             return 0;
         }
         if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--pretty") == 0) pretty = 1;
+        else if (!strcmp(argv[i], "-s") || !strcmp(argv[i], "--since")) since = 1;
         else {
             fprintf(stderr, "uptime: invalid option '%s'\n", argv[i]);
             return 1;
@@ -46,6 +49,13 @@ int cmd_uptime(int argc, char **argv) {
         return 1;
     }
     up = strtoul(buf, NULL, 10);
+    if (since) {
+        now = time(NULL) - (time_t)up;
+        tm = localtime(&now);
+        if (!tm || !strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", tm)) return 1;
+        puts(buf);
+        return 0;
+    }
     d = up / 86400;
     h = up / 3600 % 24;
     m = up / 60 % 60;

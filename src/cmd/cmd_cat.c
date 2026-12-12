@@ -1,108 +1,97 @@
+#include <getopt.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include "cu.h"
 
-#define O_RDONLY 0
+static int cat_copy(FILE *in) {
+    char buf[4096];
+    ssize_t n;
 
-static int cat_one(const char *arg, int show_line_numbers) {
-    char path[256];
-    int fd, rd, line, at_line_start, i;
-    uint64_t size, type;
-    char buf[256];
-    char last_char;
-
-    if (cu_path_abs(arg, path, sizeof(path)) < 0) return 1;
-
-    fd = vfs_open(path, O_RDONLY);
-    if (fd < 0) {
-        printf("cat: cannot open '%s'\n", path);
-        return 1;
+    while ((n = read(fileno(in), buf, sizeof(buf))) > 0) {
+        if (fwrite(buf, 1, n, stdout) != (size_t)n || fflush(stdout)) return 1;
     }
-
-    size = 0;
-    type = 0;
-    if (vfs_stat(fd, &size, &type) < 0) {
-        printf("cat: cannot stat '%s'\n", path);
-        vfs_close_fd(fd);
-        return 1;
-    }
-    if ((type & 0x07) == 0x02) {
-        printf("cat: '%s' is a directory\n", path);
-        vfs_close_fd(fd);
-        return 1;
-    }
-
-    line = 1;
-    at_line_start = 1;
-    last_char = '\n';
-    while ((rd = vfs_read_fd(fd, buf, sizeof(buf))) > 0) {
-        if (show_line_numbers) {
-            for (i = 0; i < rd; i++) {
-                if (at_line_start) {
-                    printf("%6d  ", line++);
-                    at_line_start = 0;
-                }
-                putchar(buf[i]);
-                if (buf[i] == '\n') at_line_start = 1;
-            }
-        } else {
-            write(STDOUT_FILENO, buf, (unsigned int)rd);
-        }
-        last_char = buf[rd - 1];
-    }
-
-    if (rd < 0) {
-        printf("cat: read error on '%s'\n", path);
-        vfs_close_fd(fd);
-        return 1;
-    }
-
-    if (last_char != '\n') {
-        putchar('\n');
-    }
-
-    vfs_close_fd(fd);
-    return 0;
+    return n < 0;
 }
 
 int cmd_cat(int argc, char **argv) {
-    int file_count, i, rc;
-    int show_line_numbers;
-    const char *p;
+    static const struct option options[] = {
+        {"number", no_argument, NULL, 'n'},
+        {"number-nonblank", no_argument, NULL, 'b'},
+        {"squeeze-blank", no_argument, NULL, 's'},
+        {"show-ends", no_argument, NULL, 'E'},
+        {"show-tabs", no_argument, NULL, 'T'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    int number, nonblank, squeeze, ends, tabs, start, blank, c, i, rc, error;
+    unsigned long line;
+    const char *path;
+    FILE *in;
 
-    show_line_numbers = 0;
-    file_count = 0;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], cu_option_help) == 0 ||
-            strcmp(argv[i], cu_option_help_short) == 0) {
-            puts("Usage: cat [-n] FILE...");
-            puts("Concatenate files and print to standard output.");
-            puts("");
-            puts("  -n         number all output lines");
-            puts("  -h, --help display this help and exit");
+    number = nonblank = squeeze = ends = tabs = blank = rc = 0;
+    start = line = 1;
+    while ((c = getopt_long(argc, argv, "nbsETh", options, NULL)) != -1) {
+        if (c == 'n') number = 1;
+        else if (c == 'b') nonblank = 1;
+        else if (c == 's') squeeze = 1;
+        else if (c == 'E') ends = 1;
+        else if (c == 'T') tabs = 1;
+        else if (c == 'h') {
+            puts("Usage: cat [OPTIONS] [FILE]...\n"
+                 "Copy files to standard output. Use - or omit FILE to read standard input.\n"
+                 "\n"
+                 "  -n, --number           Number all lines\n"
+                 "  -b, --number-nonblank  Number only nonempty lines, overriding -n\n"
+                 "  -s, --squeeze-blank    Replace consecutive empty lines with one\n"
+                 "  -E, --show-ends        Mark line endings with $\n"
+                 "  -T, --show-tabs        Display tabs as ^I\n"
+                 "  -h, --help             Show this help");
             return 0;
+        } else return 1;
+    }
+
+    i = optind;
+    do {
+        path = i < argc ? argv[i] : "-";
+        in = strcmp(path, "-") == 0 ? stdin : fopen(path, "r");
+        if (!in) {
+            fprintf(stderr, "cat: cannot open '%s'\n", path);
+            rc = 1;
+            continue;
         }
-        if (argv[i][0] == '-') {
-            for (p = argv[i] + 1; *p; p++) {
-                if (*p == 'n') show_line_numbers = 1;
-            }
+        if (cu_output_is_input(fileno(in))) {
+            fprintf(stderr, "cat: %s is the output file\n", path);
+            if (in != stdin) fclose(in);
+            rc = 1;
+            continue;
+        }
+        if (!number && !nonblank && !squeeze && !ends && !tabs) {
+            error = cat_copy(in);
         } else {
-            file_count++;
+            while ((c = getc_unlocked(in)) != EOF) {
+                if (start) {
+                    if (squeeze && blank && c == '\n') continue;
+                    blank = c == '\n';
+                    if (nonblank ? !blank : number) printf("%6lu\t", line++);
+                }
+                start = c == '\n';
+                if (ends && start) putchar('$');
+                if (tabs && c == '\t') fputs("^I", stdout);
+                else if (putchar_unlocked(c) == EOF) break;
+            }
+            error = ferror(in);
         }
-    }
-
-    if (file_count == 0) {
-        printf("cat: missing operand\n");
+        if (in != stdin) fclose(in);
+        if (ferror(stdout)) break;
+        if (error) {
+            fprintf(stderr, "cat: read error on '%s'\n", path);
+            rc = 1;
+        }
+    } while (++i < argc);
+    if (fflush(stdout) || ferror(stdout)) {
+        fprintf(stderr, "cat: write error\n");
         return 1;
-    }
-
-    rc = 0;
-    for (i = 1; i < argc; i++) {
-        if (argv[i] && argv[i][0] != '-') {
-            if (cat_one(argv[i], show_line_numbers) != 0) rc = 1;
-        }
     }
     return rc;
 }

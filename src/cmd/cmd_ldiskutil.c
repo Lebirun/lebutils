@@ -1,3 +1,5 @@
+#include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +12,7 @@
 #include "cu.h"
 
 #define SECTOR_SIZE 512
-#define MAX_PARTS 16
+#define GPT_ENTRIES 128
 #define MBR_SIG 0xAA55
 #define GPT_SIG_VAL 0x5452415020494645ULL
 
@@ -81,8 +83,8 @@ typedef struct {
     uint64_t start_lba;
     uint64_t sector_count;
     uint8_t  mbr_type;
-    uint8_t  gpt_type_guid[16];
-    char     gpt_name[72];
+    uint8_t  mbr_status;
+    ld_gpt_entry_t gpt;
 } ld_part_info_t;
 
 typedef struct {
@@ -91,7 +93,7 @@ typedef struct {
     int      is_gpt;
     int      part_count;
     uint64_t disk_sectors;
-    ld_part_info_t parts[MAX_PARTS];
+    ld_part_info_t *parts;
     int      modified;
     uint8_t  mbr_bootstrap[446];
     uint8_t  gpt_disk_guid[16];
@@ -172,7 +174,7 @@ static int ld_read_key(void) {
     char seq[4];
     int n;
 
-    n = read(STDIN_FILENO, &c, 1);
+    do n = read(STDIN_FILENO, &c, 1); while (n < 0 && errno == EINTR);
     if (n <= 0) return -1;
 
     if (c == '\x1b') {
@@ -307,12 +309,13 @@ static void ld_format_size(uint64_t sectors, char *buf, int bufsz) {
     }
 }
 
-static int ld_disk_read(const char *devpath, uint32_t lba, uint32_t count, void *buf) {
+static int ld_disk_read(const char *devpath, uint64_t lba, uint32_t count, void *buf) {
     int fd;
     uint32_t total;
     int ret;
     off_t offset;
 
+    if (lba > INT64_MAX / SECTOR_SIZE) return -1;
     fd = vfs_open(devpath, 0);
     if (fd < 0) return -1;
 
@@ -332,12 +335,13 @@ static int ld_disk_read(const char *devpath, uint32_t lba, uint32_t count, void 
     return ret;
 }
 
-static int ld_disk_write(const char *devpath, uint32_t lba, uint32_t count, const void *buf) {
+static int ld_disk_write(const char *devpath, uint64_t lba, uint32_t count, const void *buf) {
     int fd;
     uint32_t total;
     int ret;
     off_t offset;
 
+    if (lba > INT64_MAX / SECTOR_SIZE) return -1;
     fd = vfs_open(devpath, 2);
     if (fd < 0) return -1;
 
@@ -357,138 +361,6 @@ static int ld_disk_write(const char *devpath, uint32_t lba, uint32_t count, cons
     return ret;
 }
 
-static int ld_scan_disk(ld_disk_t *disk) {
-    uint8_t *sector0;
-    uint8_t *sector1;
-    uint8_t *entries_buf;
-    ld_mbr_t *mbr;
-    ld_gpt_header_t *gpt;
-    int ret;
-    int result;
-    int i;
-    int stat_fd;
-    uint64_t dev_size;
-    uint64_t dev_type;
-
-    sector0 = NULL;
-    sector1 = NULL;
-    entries_buf = NULL;
-    result = -1;
-
-    memset(disk->parts, 0, sizeof(disk->parts));
-    disk->part_count = 0;
-    disk->is_gpt = 0;
-    disk->disk_sectors = 0;
-    disk->modified = 0;
-
-    sector0 = (uint8_t *)malloc(SECTOR_SIZE);
-    sector1 = (uint8_t *)malloc(SECTOR_SIZE);
-    entries_buf = (uint8_t *)malloc(SECTOR_SIZE * 32);
-    if (!sector0 || !sector1 || !entries_buf)
-        goto out;
-
-    stat_fd = vfs_open(disk->devpath, 0);
-    if (stat_fd >= 0) {
-        dev_size = 0;
-        dev_type = 0;
-        if (vfs_stat(stat_fd, &dev_size, &dev_type) == 0 && dev_size > 0) {
-            disk->disk_sectors = (uint64_t)dev_size / SECTOR_SIZE;
-        }
-        vfs_close_fd(stat_fd);
-    }
-
-    ret = ld_disk_read(disk->devpath, 0, 1, sector0);
-    if (ret < SECTOR_SIZE) goto out;
-
-    mbr = (ld_mbr_t *)sector0;
-    memcpy(disk->mbr_bootstrap, mbr->bootstrap, 446);
-
-    if (mbr->signature != MBR_SIG) {
-        result = 0;
-        goto out;
-    }
-
-    ret = ld_disk_read(disk->devpath, 1, 1, sector1);
-    if (ret >= SECTOR_SIZE) {
-        gpt = (ld_gpt_header_t *)sector1;
-        if (gpt->signature == GPT_SIG_VAL) {
-            ld_gpt_entry_t *entry;
-            uint32_t entry_lba;
-            uint32_t entry_sectors;
-            int nr;
-            int j;
-
-            disk->is_gpt = 1;
-            disk->disk_sectors = gpt->alternate_lba + 1;
-            memcpy(disk->gpt_disk_guid, gpt->disk_guid, 16);
-
-            entry_lba = (uint32_t)gpt->partition_entry_lba;
-            nr = (int)gpt->num_partition_entries;
-            if (nr > 128) nr = 128;
-
-            entry_sectors = (uint32_t)((nr * gpt->partition_entry_size + 511) / 512);
-            if (entry_sectors > 32) entry_sectors = 32;
-
-            ret = ld_disk_read(disk->devpath, entry_lba, entry_sectors, entries_buf);
-            if (ret > 0) {
-                j = 0;
-                for (i = 0; i < nr && j < MAX_PARTS; i++) {
-                    entry = (ld_gpt_entry_t *)(entries_buf + i * gpt->partition_entry_size);
-                    if (ld_guid_is_zero(entry->type_guid)) continue;
-                    disk->parts[j].valid = 1;
-                    disk->parts[j].number = i + 1;
-                    disk->parts[j].start_lba = entry->starting_lba;
-                    disk->parts[j].sector_count = entry->ending_lba - entry->starting_lba + 1;
-                    memcpy(disk->parts[j].gpt_type_guid, entry->type_guid, 16);
-                    disk->parts[j].mbr_type = 0;
-                    {
-                        int k;
-                        for (k = 0; k < 36 && entry->name[k]; k++) {
-                            disk->parts[j].gpt_name[k] = (char)(entry->name[k] & 0x7F);
-                        }
-                        disk->parts[j].gpt_name[k] = '\0';
-                    }
-                    j++;
-                }
-                disk->part_count = j;
-            }
-            result = 0;
-            goto out;
-        }
-    }
-
-    {
-        uint64_t max_end;
-        max_end = 0;
-        for (i = 0; i < 4; i++) {
-            if (mbr->parts[i].type == 0) continue;
-            if (disk->part_count >= MAX_PARTS) break;
-            disk->parts[disk->part_count].valid = 1;
-            disk->parts[disk->part_count].number = i + 1;
-            disk->parts[disk->part_count].start_lba = mbr->parts[i].lba_start;
-            disk->parts[disk->part_count].sector_count = mbr->parts[i].sector_count;
-            disk->parts[disk->part_count].mbr_type = mbr->parts[i].type;
-            memset(disk->parts[disk->part_count].gpt_type_guid, 0, 16);
-            disk->parts[disk->part_count].gpt_name[0] = '\0';
-            {
-                uint64_t end;
-                end = (uint64_t)mbr->parts[i].lba_start + mbr->parts[i].sector_count;
-                if (end > max_end) max_end = end;
-            }
-            disk->part_count++;
-        }
-        if (max_end > 0) disk->disk_sectors = max_end;
-    }
-
-    result = 0;
-
-out:
-    free(sector0);
-    free(sector1);
-    free(entries_buf);
-    return result;
-}
-
 static uint32_t ld_crc32(const uint8_t *data, uint32_t len) {
     uint32_t crc;
     uint32_t i;
@@ -505,6 +377,92 @@ static uint32_t ld_crc32(const uint8_t *data, uint32_t len) {
         }
     }
     return ~crc;
+}
+
+static int ld_scan_disk(ld_disk_t *disk) {
+    ld_mbr_t mbr;
+    ld_gpt_header_t *gpt;
+    ld_gpt_entry_t *entries;
+    ld_part_info_t *part;
+    uint8_t sector[SECTOR_SIZE];
+    uint64_t size, type, max_end, end;
+    uint32_t i, sectors, checksum;
+    int fd, bytes;
+
+    fd = vfs_open(disk->devpath, 0);
+    if (fd < 0) return -1;
+    if (!vfs_stat(fd, &size, &type)) disk->disk_sectors = size / SECTOR_SIZE;
+    vfs_close_fd(fd);
+    if (ld_disk_read(disk->devpath, 0, 1, &mbr) != SECTOR_SIZE) return -1;
+    memcpy(disk->mbr_bootstrap, mbr.bootstrap, sizeof(mbr.bootstrap));
+    if (mbr.signature != MBR_SIG) return 0;
+    for (i = 0; i < 4; i++) if (mbr.parts[i].type == 0xEE) break;
+    if (i < 4) {
+        if (ld_disk_read(disk->devpath, 1, 1, sector) != SECTOR_SIZE) return -1;
+        gpt = (ld_gpt_header_t *)sector;
+        if (gpt->signature != GPT_SIG_VAL || gpt->header_size < sizeof(*gpt) ||
+            gpt->header_size > SECTOR_SIZE || gpt->my_lba != 1) return -1;
+        checksum = gpt->header_crc32;
+        gpt->header_crc32 = 0;
+        if (ld_crc32(sector, gpt->header_size) != checksum) return -1;
+        if (!gpt->num_partition_entries || gpt->num_partition_entries > GPT_ENTRIES ||
+            gpt->partition_entry_size != sizeof(*entries) || gpt->partition_entry_lba < 2 ||
+            gpt->alternate_lba < 34 || gpt->alternate_lba > INT64_MAX / SECTOR_SIZE ||
+            (disk->disk_sectors && gpt->alternate_lba >= disk->disk_sectors)) return -1;
+        disk->is_gpt = 1;
+        disk->disk_sectors = gpt->alternate_lba + 1;
+        memcpy(disk->gpt_disk_guid, gpt->disk_guid, 16);
+        sectors = (gpt->num_partition_entries * sizeof(*entries) + SECTOR_SIZE - 1) / SECTOR_SIZE;
+        bytes = sectors * SECTOR_SIZE;
+        entries = malloc(bytes);
+        if (!entries) return -1;
+        if (ld_disk_read(disk->devpath, gpt->partition_entry_lba, sectors, entries) != bytes ||
+            ld_crc32((uint8_t *)entries, gpt->num_partition_entries * sizeof(*entries)) != gpt->partition_array_crc32)
+            goto failed;
+        for (i = 0; i < gpt->num_partition_entries; i++) {
+            if (ld_guid_is_zero(entries[i].type_guid)) continue;
+            if (entries[i].starting_lba < 34 || entries[i].ending_lba < entries[i].starting_lba ||
+                entries[i].ending_lba >= gpt->alternate_lba - 32) goto failed;
+            disk->part_count++;
+        }
+        if (disk->part_count) {
+            disk->parts = calloc(disk->part_count, sizeof(*part));
+            if (!disk->parts) goto failed;
+        }
+        disk->part_count = 0;
+        for (i = 0; i < gpt->num_partition_entries; i++) {
+            if (ld_guid_is_zero(entries[i].type_guid)) continue;
+            part = &disk->parts[disk->part_count++];
+            part->valid = 1;
+            part->number = i + 1;
+            part->start_lba = entries[i].starting_lba;
+            part->sector_count = entries[i].ending_lba - entries[i].starting_lba + 1;
+            part->gpt = entries[i];
+        }
+        free(entries);
+        return 0;
+    }
+
+    disk->parts = calloc(4, sizeof(*part));
+    if (!disk->parts) return -1;
+    max_end = 0;
+    for (i = 0; i < 4; i++) {
+        if (!mbr.parts[i].type) continue;
+        part = &disk->parts[disk->part_count++];
+        part->valid = 1;
+        part->number = i + 1;
+        part->start_lba = mbr.parts[i].lba_start;
+        part->sector_count = mbr.parts[i].sector_count;
+        part->mbr_type = mbr.parts[i].type;
+        part->mbr_status = mbr.parts[i].status;
+        end = part->start_lba + part->sector_count;
+        if (end > max_end) max_end = end;
+    }
+    if (!disk->disk_sectors) disk->disk_sectors = max_end;
+    return 0;
+failed:
+    free(entries);
+    return -1;
 }
 
 static void ld_generate_guid(uint8_t *guid) {
@@ -556,6 +514,7 @@ static uint64_t ld_find_max_sectors(ld_disk_t *disk, uint64_t start) {
     uint64_t nearest;
     int i;
 
+    if (start < (disk->is_gpt ? 34u : 1u)) return 0;
     if (disk->is_gpt)
         max_end = disk->disk_sectors > 34 ? disk->disk_sectors - 34 : disk->disk_sectors;
     else
@@ -564,6 +523,7 @@ static uint64_t ld_find_max_sectors(ld_disk_t *disk, uint64_t start) {
     nearest = max_end;
     for (i = 0; i < disk->part_count; i++) {
         if (!disk->parts[i].valid) continue;
+        if (start >= disk->parts[i].start_lba && start - disk->parts[i].start_lba < disk->parts[i].sector_count) return 0;
         if (disk->parts[i].start_lba > start && disk->parts[i].start_lba < nearest)
             nearest = disk->parts[i].start_lba;
     }
@@ -572,25 +532,20 @@ static uint64_t ld_find_max_sectors(ld_disk_t *disk, uint64_t start) {
 }
 
 static uint64_t ld_parse_size_input(const char *s, uint64_t max_sectors) {
-    uint64_t val;
-    int len;
-    char suffix;
+    uint64_t val, scale;
+    char *end;
 
-    len = (int)strlen(s);
-    if (len == 0) return max_sectors;
-
-    suffix = s[len - 1];
-    val = strtoull(s, NULL, 10);
-
-    if (suffix == 'M' || suffix == 'm')
-        val = val * 1024 * 1024 / SECTOR_SIZE;
-    else if (suffix == 'G' || suffix == 'g')
-        val = val * 1024 * 1024 * 1024 / SECTOR_SIZE;
-    else if (suffix == 'K' || suffix == 'k')
-        val = val * 1024 / SECTOR_SIZE;
-
-    if (val > max_sectors) val = max_sectors;
-    return val;
+    if (*s < '0' || *s > '9') return 0;
+    errno = 0;
+    val = strtoull(s, &end, 10);
+    if (errno || (*end && end[1])) return 0;
+    if (!*end) scale = 1;
+    else if (*end == 'K' || *end == 'k') scale = 1024 / SECTOR_SIZE;
+    else if (*end == 'M' || *end == 'm') scale = 1024 * 1024 / SECTOR_SIZE;
+    else if (*end == 'G' || *end == 'g') scale = 1024 * 1024 * 1024 / SECTOR_SIZE;
+    else return 0;
+    if (val > max_sectors / scale) return 0;
+    return val * scale;
 }
 
 static void ld_move_cursor(int row, int col) {
@@ -690,7 +645,7 @@ static void ld_draw_header(void) {
 static void ld_draw_partition_list(void) {
     int start_row;
     int max_visible;
-    int i;
+    int i, first;
     char line[256];
     char sizebuf[32];
     const char *type_name;
@@ -699,15 +654,16 @@ static void ld_draw_partition_list(void) {
     max_visible = S.screen_rows - 10;
     if (max_visible < 1) max_visible = 1;
 
-    for (i = 0; i < max_visible; i++) {
-        ld_move_cursor(start_row + i, 1);
+    first = S.sel_part < max_visible ? 0 : S.sel_part - max_visible + 1;
+    for (i = first; i < first + max_visible; i++) {
+        ld_move_cursor(start_row + i - first, 1);
         ld_clear_line();
 
         if (i < S.disk.part_count && S.disk.parts[i].valid) {
             ld_format_size(S.disk.parts[i].sector_count, sizebuf, sizeof(sizebuf));
 
             if (S.disk.is_gpt) {
-                type_name = ld_gpt_type_name(S.disk.parts[i].gpt_type_guid);
+                type_name = ld_gpt_type_name(S.disk.parts[i].gpt.type_guid);
                 snprintf(line, sizeof(line), "  %-4d  %12llu  %12llu  %12llu  %10s  %-20s",
                          S.disk.parts[i].number,
                          (unsigned long long)S.disk.parts[i].start_lba,
@@ -826,7 +782,7 @@ static int ld_prompt_input(const char *title, char *buf, int bufsz) {
             ld_hide_cursor();
             return 0;
         }
-        if (key == '\x1b') {
+        if (key < 0 || key == '\x1b') {
             buf[0] = '\0';
             ld_hide_cursor();
             return -1;
@@ -890,14 +846,15 @@ static void ld_action_new(void) {
     int slot;
     int next_num;
     int i;
-    int used[4];
-    int k;
+    unsigned char used[GPT_ENTRIES];
+    ld_part_info_t *parts;
+    char prompt[96], *end;
 
     if (!S.disk.is_gpt && S.disk.part_count >= 4) {
         strcpy(S.msg, " Max 4 primary partitions for MBR.");
         return;
     }
-    if (S.disk.part_count >= MAX_PARTS) {
+    if (S.disk.part_count >= GPT_ENTRIES) {
         strcpy(S.msg, " Maximum partitions reached.");
         return;
     }
@@ -919,18 +876,21 @@ static void ld_action_new(void) {
     }
 
     {
-        char prompt[96];
         ld_format_size(max_sectors, sizebuf, sizeof(sizebuf));
         snprintf(prompt, sizeof(prompt), "First sector (default %llu)", (unsigned long long)start);
         if (ld_prompt_input(prompt, buf, sizeof(buf)) < 0) return;
         if (buf[0] != '\0') {
-            start = strtoull(buf, NULL, 10);
+            errno = 0;
+            start = strtoull(buf, &end, 10);
             max_sectors = ld_find_max_sectors(&S.disk, start);
+            if (errno || *end || !max_sectors) {
+                strcpy(S.msg, " Invalid first sector.");
+                return;
+            }
         }
     }
 
     {
-        char prompt[96];
         ld_format_size(max_sectors, sizebuf, sizeof(sizebuf));
         snprintf(prompt, sizeof(prompt), "Size (+100M, +1G, or sectors, default %s)", sizebuf);
         if (ld_prompt_input(prompt, buf, sizeof(buf)) < 0) return;
@@ -946,46 +906,27 @@ static void ld_action_new(void) {
         strcpy(S.msg, " Invalid size.");
         return;
     }
-    if (sectors % 2048 != 0) {
-        sectors = (sectors / 2048) * 2048;
-        if (sectors == 0) sectors = 2048;
-    }
 
     slot = S.disk.part_count;
-    if (!S.disk.is_gpt) {
-        memset(used, 0, sizeof(used));
-        for (i = 0; i < S.disk.part_count; i++) {
-            k = S.disk.parts[i].number - 1;
-            if (S.disk.parts[i].valid && k >= 0 && k < 4)
-                used[k] = 1;
-        }
-        next_num = 0;
-        for (k = 0; k < 4; k++) {
-            if (!used[k]) {
-                next_num = k + 1;
-                break;
-            }
-        }
-        if (next_num == 0) {
-            strcpy(S.msg, " No free MBR slot available.");
-            return;
-        }
-    } else {
-        next_num = 1;
-        for (i = 0; i < S.disk.part_count; i++) {
-            if (S.disk.parts[i].valid && S.disk.parts[i].number >= next_num)
-                next_num = S.disk.parts[i].number + 1;
-        }
+    memset(used, 0, sizeof(used));
+    for (i = 0; i < slot; i++) used[S.disk.parts[i].number - 1] = 1;
+    next_num = 1;
+    while (used[next_num - 1]) next_num++;
+    parts = realloc(S.disk.parts, (slot + 1) * sizeof(*parts));
+    if (!parts) {
+        strcpy(S.msg, " Out of memory.");
+        return;
     }
-
+    S.disk.parts = parts;
+    memset(&parts[slot], 0, sizeof(*parts));
     S.disk.parts[slot].valid = 1;
     S.disk.parts[slot].number = next_num;
     S.disk.parts[slot].start_lba = start;
     S.disk.parts[slot].sector_count = sectors;
 
     if (S.disk.is_gpt) {
-        memcpy(S.disk.parts[slot].gpt_type_guid, LD_GPT_LINUX_FS, 16);
-        S.disk.parts[slot].gpt_name[0] = '\0';
+        memcpy(S.disk.parts[slot].gpt.type_guid, LD_GPT_LINUX_FS, 16);
+        ld_generate_guid(S.disk.parts[slot].gpt.unique_guid);
     } else {
         S.disk.parts[slot].mbr_type = 0x83;
     }
@@ -1091,12 +1032,6 @@ static void ld_action_resize(void) {
         strcpy(S.msg, " Invalid size.");
         return;
     }
-    if (new_sectors % 2048 != 0) {
-        new_sectors = (new_sectors / 2048) * 2048;
-        if (new_sectors == 0) new_sectors = 2048;
-    }
-    if (new_sectors > max_sectors)
-        new_sectors = max_sectors;
 
     S.disk.parts[idx].sector_count = new_sectors;
     S.disk.modified = 1;
@@ -1158,7 +1093,7 @@ static int ld_type_selector(const char *title, const char **names, int count) {
             if (sel >= top + max_vis) top = sel - max_vis + 1;
         } else if (key == LD_KEY_ENTER) {
             return sel;
-        } else if (key == '\x1b') {
+        } else if (key < 0 || key == '\x1b') {
             return -1;
         }
     }
@@ -1184,7 +1119,7 @@ static void ld_action_type(void) {
             names[i] = ld_gpt_types[i].name;
         sel = ld_type_selector("Select GPT partition type:", names, LD_GPT_TYPE_COUNT);
         if (sel < 0) return;
-        memcpy(S.disk.parts[idx].gpt_type_guid, ld_gpt_types[sel].guid, 16);
+        memcpy(S.disk.parts[idx].gpt.type_guid, ld_gpt_types[sel].guid, 16);
     } else {
         for (i = 0; i < LD_MBR_TYPE_COUNT; i++) {
             snprintf(mbr_labels[i], sizeof(mbr_labels[i]), "%02X  %s",
@@ -1212,7 +1147,9 @@ static int ld_write_mbr(ld_disk_t *disk) {
         if (!disk->parts[i].valid) continue;
         slot = disk->parts[i].number - 1;
         if (slot < 0 || slot >= 4) continue;
-        mbr.parts[slot].status = 0;
+        if (disk->parts[i].start_lba > UINT32_MAX || disk->parts[i].sector_count > UINT32_MAX)
+            return -1;
+        mbr.parts[slot].status = disk->parts[i].mbr_status;
         mbr.parts[slot].type = disk->parts[i].mbr_type;
         mbr.parts[slot].lba_start = (uint32_t)disk->parts[i].start_lba;
         mbr.parts[slot].sector_count = (uint32_t)disk->parts[i].sector_count;
@@ -1233,7 +1170,7 @@ static int ld_write_gpt(ld_disk_t *disk) {
     ld_gpt_entry_t *entry;
     uint32_t entries_crc;
     uint32_t entries_sectors;
-    uint32_t alt_entries_lba;
+    uint64_t alt_entries_lba;
     uint64_t alt_lba;
     int i;
     int num_entries;
@@ -1244,18 +1181,19 @@ static int ld_write_gpt(ld_disk_t *disk) {
     alt_sector = NULL;
     result = -1;
 
-    if (disk->disk_sectors < 2048) goto out;
+    if (disk->disk_sectors < 2048 || disk->disk_sectors - 1 > INT64_MAX / SECTOR_SIZE) goto out;
 
-    num_entries = 128;
+    num_entries = GPT_ENTRIES;
     entries_sectors = (uint32_t)((num_entries * sizeof(ld_gpt_entry_t) + 511) / 512);
 
-    entries_buf = (uint8_t *)malloc(SECTOR_SIZE * 32);
+    entries_buf = calloc(entries_sectors, SECTOR_SIZE);
     hdr_sector = (uint8_t *)malloc(SECTOR_SIZE);
     alt_sector = (uint8_t *)malloc(SECTOR_SIZE);
     if (!entries_buf || !hdr_sector || !alt_sector)
         goto out;
 
     memset(&pmbr, 0, sizeof(pmbr));
+    memcpy(pmbr.bootstrap, disk->mbr_bootstrap, sizeof(pmbr.bootstrap));
     pmbr.signature = MBR_SIG;
     pmbr.parts[0].type = 0xEE;
     pmbr.parts[0].lba_start = 1;
@@ -1269,23 +1207,12 @@ static int ld_write_gpt(ld_disk_t *disk) {
 
     alt_lba = disk->disk_sectors - 1;
 
-    memset(entries_buf, 0, SECTOR_SIZE * 32);
     for (i = 0; i < disk->part_count && i < num_entries; i++) {
         if (!disk->parts[i].valid) continue;
-        entry = (ld_gpt_entry_t *)(entries_buf + i * sizeof(ld_gpt_entry_t));
-        memcpy(entry->type_guid, disk->parts[i].gpt_type_guid, 16);
-        ld_generate_guid(entry->unique_guid);
+        entry = &((ld_gpt_entry_t *)entries_buf)[disk->parts[i].number - 1];
+        *entry = disk->parts[i].gpt;
         entry->starting_lba = disk->parts[i].start_lba;
-        entry->ending_lba = disk->parts[i].start_lba + disk->parts[i].sector_count - 1;
-        entry->attributes = 0;
-        {
-            int k;
-            int nlen;
-            nlen = (int)strlen(disk->parts[i].gpt_name);
-            if (nlen > 36) nlen = 36;
-            for (k = 0; k < nlen; k++)
-                entry->name[k] = (uint16_t)(unsigned char)disk->parts[i].gpt_name[k];
-        }
+        entry->ending_lba = entry->starting_lba + disk->parts[i].sector_count - 1;
     }
 
     entries_crc = ld_crc32(entries_buf, num_entries * sizeof(ld_gpt_entry_t));
@@ -1314,8 +1241,9 @@ static int ld_write_gpt(ld_disk_t *disk) {
     if (ld_disk_write(disk->devpath, 2, entries_sectors, entries_buf) < (int)(entries_sectors * SECTOR_SIZE))
         goto out;
 
-    alt_entries_lba = (uint32_t)(alt_lba - entries_sectors);
-    ld_disk_write(disk->devpath, alt_entries_lba, entries_sectors, entries_buf);
+    alt_entries_lba = alt_lba - entries_sectors;
+    if (ld_disk_write(disk->devpath, alt_entries_lba, entries_sectors, entries_buf) !=
+        (int)(entries_sectors * SECTOR_SIZE)) goto out;
 
     memcpy(&alt_hdr, &hdr, sizeof(hdr));
     alt_hdr.my_lba = alt_lba;
@@ -1326,7 +1254,7 @@ static int ld_write_gpt(ld_disk_t *disk) {
 
     memset(alt_sector, 0, SECTOR_SIZE);
     memcpy(alt_sector, &alt_hdr, sizeof(alt_hdr));
-    ld_disk_write(disk->devpath, (uint32_t)alt_lba, 1, alt_sector);
+    if (ld_disk_write(disk->devpath, alt_lba, 1, alt_sector) != SECTOR_SIZE) goto out;
 
     result = 0;
 
@@ -1397,7 +1325,8 @@ static void ld_action_create_dos(void) {
     }
     S.disk.is_gpt = 0;
     S.disk.part_count = 0;
-    memset(S.disk.parts, 0, sizeof(S.disk.parts));
+    free(S.disk.parts);
+    S.disk.parts = NULL;
     memset(S.disk.mbr_bootstrap, 0, 446);
     S.disk.modified = 1;
     S.sel_part = 0;
@@ -1422,7 +1351,8 @@ static void ld_action_create_gpt(void) {
     }
     S.disk.is_gpt = 1;
     S.disk.part_count = 0;
-    memset(S.disk.parts, 0, sizeof(S.disk.parts));
+    free(S.disk.parts);
+    S.disk.parts = NULL;
     ld_generate_guid(S.disk.gpt_disk_guid);
     S.disk.modified = 1;
     S.sel_part = 0;
@@ -1568,7 +1498,7 @@ static int ld_is_whole_disk(const char *name) {
     if (name[2] < 'a' || name[2] > 'z')
         return 0;
     for (i = 3; name[i]; i++) {
-        if (name[i] >= '0' && name[i] <= '9')
+        if (name[i] < 'a' || name[i] > 'z')
             return 0;
     }
     return 1;
@@ -1593,20 +1523,22 @@ static int ld_tui(const char *devpath) {
     if (p[0] == '/' && p[1] == 'd' && p[2] == 'e' && p[3] == 'v' && p[4] == '/')
         p += 5;
 
-    if (!ld_is_whole_disk(p)) {
+    if (!ld_is_whole_disk(p) || strlen(p) >= sizeof(S.disk.devname) ||
+        strlen(devpath) >= sizeof(S.disk.devpath)) {
         printf("Error: %s is not a whole disk device.\n", devpath);
         printf("ldiskutil only works with whole disks (e.g. /dev/sda), not partitions.\n");
         return 1;
     }
 
-    strncpy(S.disk.devname, p, sizeof(S.disk.devname) - 1);
-    strncpy(S.disk.devpath, devpath, sizeof(S.disk.devpath) - 1);
+    strcpy(S.disk.devname, p);
+    snprintf(S.disk.devpath, sizeof(S.disk.devpath), "/dev/%s", p);
 
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &winsize) == 0 &&
         winsize.ws_row > 0 && winsize.ws_col > 0) {
         S.screen_rows = (int)winsize.ws_row;
         S.screen_cols = (int)winsize.ws_col;
     } else {
+        rows = cols = 0;
         fb_getinfo(&width, &height, &bpp, &font_h, &rows, &cursor_row,
                    &font_w, &cols);
         S.screen_rows = (int)rows;
@@ -1615,7 +1547,10 @@ static int ld_tui(const char *devpath) {
     if (S.screen_rows < 10) S.screen_rows = 24;
     if (S.screen_cols < 40) S.screen_cols = 80;
 
-    ld_scan_disk(&S.disk);
+    if (ld_scan_disk(&S.disk) < 0) {
+        fprintf(stderr, "ldiskutil: cannot read partition table on %s\n", S.disk.devpath);
+        return 1;
+    }
 
     S.sel_part = 0;
     S.sel_action = 0;
@@ -1623,6 +1558,7 @@ static int ld_tui(const char *devpath) {
 
     ld_enable_raw();
     if (!ld_raw_on) {
+        free(S.disk.parts);
         fprintf(stderr, "ldiskutil: unable to configure terminal\n");
         return 1;
     }
@@ -1632,7 +1568,7 @@ static int ld_tui(const char *devpath) {
 
     while (S.running) {
         key = ld_read_key();
-        if (key < 0) continue;
+        if (key < 0) break;
         ld_process_key(key);
         if (S.running) ld_draw_all();
     }
@@ -1642,8 +1578,8 @@ static int ld_tui(const char *devpath) {
     ld_show_cursor();
     ld_reset_color();
     ld_disable_raw();
-
-    return 0;
+    free(S.disk.parts);
+    return S.running;
 }
 
 static void ld_print_partitions(ld_disk_t *disk) {
@@ -1676,7 +1612,7 @@ static void ld_print_partitions(ld_disk_t *disk) {
                    (unsigned long long)(disk->parts[i].start_lba + disk->parts[i].sector_count - 1),
                    (unsigned long long)disk->parts[i].sector_count,
                    sizebuf,
-                   ld_gpt_type_name(disk->parts[i].gpt_type_guid));
+                   ld_gpt_type_name(disk->parts[i].gpt.type_guid));
         }
     } else {
         printf("%-6s %12s %12s %12s  %-8s  %-4s  %s\n",
@@ -1697,94 +1633,76 @@ static void ld_print_partitions(ld_disk_t *disk) {
 }
 
 static void ld_usage(void) {
-    printf("Usage: ldiskutil [OPTIONS] [DEVICE]\n");
-    printf("\nPartition table manipulator for Lebirun.\n");
-    printf("\nOptions:\n");
-    printf("  -l           List partition tables on all disks\n");
-    printf("  -p DEVICE    Print partition table of a device\n");
-    printf("  --help       Show this help\n");
-    printf("\nExamples:\n");
-    printf("  ldiskutil /dev/sda      Interactive TUI on /dev/sda\n");
-    printf("  ldiskutil -l            List all disks and partitions\n");
-    printf("  ldiskutil -p /dev/sda   Print partition table\n");
+    puts("Usage: ldiskutil DEVICE\n"
+         "       ldiskutil -l\n"
+         "       ldiskutil -p DEVICE...\n"
+         "Open the interactive partition editor for DEVICE.\n"
+         "\n"
+         "  -l, --list             List partition tables on all disks\n"
+         "  -p, --print DEVICE...  Print tables for selected disks without editing\n"
+         "  -h, --help             Show this help\n"
+         "\n"
+         "Example: ldiskutil -p /dev/sda");
+}
+
+static int ld_print_device(const char *arg) {
+    ld_disk_t disk;
+    const char *name;
+
+    name = !strncmp(arg, "/dev/", 5) ? arg + 5 : arg;
+    if (!ld_is_whole_disk(name) || strchr(name, '/') || strlen(name) >= sizeof(disk.devname)) {
+        fprintf(stderr, "ldiskutil: invalid whole disk '%s'\n", arg);
+        return 1;
+    }
+    memset(&disk, 0, sizeof(disk));
+    strcpy(disk.devname, name);
+    snprintf(disk.devpath, sizeof(disk.devpath), "/dev/%s", name);
+    if (ld_scan_disk(&disk) < 0) {
+        fprintf(stderr, "ldiskutil: cannot read %s\n", disk.devpath);
+        return 1;
+    }
+    ld_print_partitions(&disk);
+    free(disk.parts);
+    return 0;
 }
 
 int cmd_ldiskutil(int argc, char **argv) {
-    ld_disk_t disk;
-    const char *devpath;
+    DIR *dir;
+    struct dirent *entry;
+    int i, rc;
 
-    if (argc < 2) {
+    if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
         ld_usage();
         return 0;
     }
-
-    if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
-        ld_usage();
-        return 0;
-    }
-
-    if (strcmp(argv[1], "-l") == 0) {
-        int fd;
-        char name[64];
-        unsigned int type;
-        unsigned int idx;
-
-        fd = vfs_open("/dev", 0);
-        if (fd < 0) {
-            printf("Error: Cannot open /dev\n");
+    rc = 0;
+    if (argc == 2 && (!strcmp(argv[1], "-l") || !strcmp(argv[1], "--list"))) {
+        dir = opendir("/dev");
+        if (!dir) {
+            perror("/dev");
             return 1;
         }
-
-        for (idx = 0; ; idx++) {
-            if (vfs_readdir(fd, name, &type, idx) != 0) break;
-            if (name[0] == 's' && name[1] == 'd' && name[2] >= 'a' && name[2] <= 'z') {
-                int has_digit;
-                int k;
-
-                has_digit = 0;
-                for (k = 3; name[k]; k++) {
-                    if (name[k] >= '0' && name[k] <= '9') has_digit = 1;
-                }
-                if (!has_digit) {
-                    memset(&disk, 0, sizeof(disk));
-                    strcpy(disk.devname, name);
-                    snprintf(disk.devpath, sizeof(disk.devpath), "/dev/%s", name);
-                    ld_scan_disk(&disk);
-                    ld_print_partitions(&disk);
-                    printf("\n");
-                }
+        for (;;) {
+            errno = 0;
+            entry = readdir(dir);
+            if (!entry) {
+                if (errno) rc = 1;
+                break;
             }
+            if (!ld_is_whole_disk(entry->d_name)) continue;
+            rc |= ld_print_device(entry->d_name);
+            putchar('\n');
         }
-        vfs_close_fd(fd);
-        return 0;
+        closedir(dir);
+        return rc;
     }
-
-    if (strcmp(argv[1], "-p") == 0) {
-        const char *p;
-
-        if (argc < 3) {
-            printf("Error: -p requires a device path.\n");
-            return 1;
-        }
-        devpath = argv[2];
-        memset(&disk, 0, sizeof(disk));
-        p = devpath;
-        if (p[0] == '/' && p[1] == 'd' && p[2] == 'e' && p[3] == 'v' && p[4] == '/')
-            p += 5;
-        if (!ld_is_whole_disk(p)) {
-            printf("Error: %s is not a whole disk device.\n", devpath);
-            printf("ldiskutil only works with whole disks (e.g. /dev/sda), not partitions.\n");
-            return 1;
-        }
-        strncpy(disk.devname, p, sizeof(disk.devname) - 1);
-        strncpy(disk.devpath, devpath, sizeof(disk.devpath) - 1);
-        if (ld_scan_disk(&disk) < 0) {
-            printf("Error: Cannot read disk %s\n", devpath);
-            return 1;
-        }
-        ld_print_partitions(&disk);
-        return 0;
+    if (argc >= 3 && (!strcmp(argv[1], "-p") || !strcmp(argv[1], "--print"))) {
+        for (i = 2; i < argc; i++) rc |= ld_print_device(argv[i]);
+        return rc;
     }
-
+    if (argc != 2 || *argv[1] == '-') {
+        ld_usage();
+        return 1;
+    }
     return ld_tui(argv[1]);
 }

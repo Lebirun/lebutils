@@ -1,9 +1,12 @@
+#include <getopt.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 #include "cu.h"
 
-#define O_RDONLY 0
 #define FILE_HDR_SZ 264
 
 struct file_magic {
@@ -48,90 +51,86 @@ static int is_text(const unsigned char *buf, int len) {
     return 1;
 }
 
-int cmd_file(int argc, char **argv) {
-    int i;
-    int fd;
-    int rd;
-    char path[256];
+static const char *identify(const char *path, int follow) {
+    struct stat st;
     unsigned char hdr[FILE_HDR_SZ];
-    uint64_t size;
-    uint64_t type;
-    const char *desc;
-    int j;
+    int fd, j;
+    ssize_t rd;
 
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: file <path>...");
-            puts("Determine file type.");
-            return 0;
-        }
+    fd = STDIN_FILENO;
+    if (strcmp(path, "-")) {
+        if (follow ? stat(path, &st) : lstat(path, &st)) return NULL;
+        if (S_ISDIR(st.st_mode)) return "directory";
+        if (S_ISLNK(st.st_mode)) return "symbolic link";
+        if (S_ISFIFO(st.st_mode)) return "fifo";
+        if (S_ISCHR(st.st_mode)) return "character device";
+        if (S_ISBLK(st.st_mode)) return "block device";
+        if (S_ISSOCK(st.st_mode)) return "socket";
+        fd = open(path, O_RDONLY);
+        if (fd < 0) return NULL;
     }
+    rd = read(fd, hdr, sizeof(hdr));
+    if (strcmp(path, "-")) close(fd);
+    if (rd < 0) return NULL;
+    if (!rd) return "empty";
+    for (j = 0; magics[j].magic; j++) {
+        if (rd >= magics[j].len && !memcmp(hdr, magics[j].magic, magics[j].len))
+            return magics[j].desc;
+    }
+    if (rd >= 262 && !memcmp(hdr + 257, mag_tar, 5)) return "tar archive";
+    if (rd >= 3 && !memcmp(hdr, "\xff\xd8\xff", 3)) return "JPEG image";
+    if (rd >= 6 && (!memcmp(hdr, "GIF89a", 6) || !memcmp(hdr, "GIF87a", 6))) return "GIF image";
+    if (rd >= 12 && !memcmp(hdr, "RIFF", 4) && !memcmp(hdr + 8, "WAVE", 4)) return "WAVE audio";
+    if (!is_text(hdr, rd)) return "data";
+    for (j = 0; j < rd; j++) if (hdr[j] >= 128) return "text";
+    return "ASCII text";
+}
 
-    if (argc < 2) {
-        fprintf(stderr, "Usage: file <path>...\n");
+int cmd_file(int argc, char **argv) {
+    static const struct option options[] = {
+        {"brief", no_argument, NULL, 'b'},
+        {"dereference", no_argument, NULL, 'L'},
+        {"no-dereference", no_argument, NULL, 'P'},
+        {"separator", required_argument, NULL, 'F'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    int brief, follow, opt, rc;
+    const char *desc, *sep;
+
+    brief = follow = rc = 0;
+    sep = ":";
+    while ((opt = getopt_long(argc, argv, "bLPF:h", options, NULL)) != -1) {
+        if (opt == 'b') brief = 1;
+        else if (opt == 'L' || opt == 'P') follow = opt == 'L';
+        else if (opt == 'F') sep = optarg;
+        else if (opt == 'h') {
+            puts("Usage: file [OPTIONS] FILE...\n"
+                 "Identify file types. Use - to read standard input.\n"
+                 "\n"
+                 "  -b, --brief           Omit filenames\n"
+                 "  -L, --dereference     Follow symbolic links\n"
+                 "  -P, --no-dereference  Identify symbolic links themselves\n"
+                 "  -F, --separator TEXT  Separate filenames and types with TEXT\n"
+                 "  -h, --help            Show this help");
+            return 0;
+        } else return 1;
+    }
+    if (optind == argc) {
+        fprintf(stderr, "file: missing operand\n"
+                        "Usage: file [OPTIONS] FILE...\n"
+                        "Try 'file --help' for more information.\n");
         return 1;
     }
-
-    for (i = 1; i < argc; i++) {
-        if (cu_path_abs(argv[i], path, sizeof(path)) < 0) {
-            printf("%s: cannot resolve path\n", argv[i]);
-            continue;
-        }
-
-        fd = vfs_open(path, O_RDONLY);
-        if (fd < 0) {
-            printf("%s: cannot open\n", argv[i]);
-            continue;
-        }
-
-        size = 0;
-        type = 0;
-        vfs_stat(fd, &size, &type);
-
-        if (type & 0x02) {
-            printf("%s: directory\n", argv[i]);
-            vfs_close_fd(fd);
-            continue;
-        }
-
-        if (size == 0) {
-            printf("%s: empty\n", argv[i]);
-            vfs_close_fd(fd);
-            continue;
-        }
-
-        rd = vfs_read_fd(fd, hdr, FILE_HDR_SZ);
-        vfs_close_fd(fd);
-
-        if (rd <= 0) {
-            printf("%s: cannot read\n", argv[i]);
-            continue;
-        }
-
-        desc = NULL;
-        for (j = 0; magics[j].magic; j++) {
-            if (rd >= magics[j].len && memcmp(hdr, magics[j].magic, magics[j].len) == 0) {
-                desc = magics[j].desc;
-                break;
-            }
-        }
-
-        if (!desc && rd >= 262) {
-            if (memcmp(hdr + 257, mag_tar, 5) == 0) {
-                desc = "tar archive";
-            }
-        }
-
+    for (; optind < argc; optind++) {
+        desc = identify(argv[optind], follow);
         if (!desc) {
-            if (is_text(hdr, rd)) {
-                desc = "ASCII text";
-            } else {
-                desc = "data";
-            }
+            perror(argv[optind]);
+            rc = 1;
+            continue;
         }
-
-        printf("%s: %s\n", argv[i], desc);
+        if (!brief) printf("%s%s ", argv[optind], sep);
+        puts(desc);
     }
-
-    return 0;
+    return rc;
 }

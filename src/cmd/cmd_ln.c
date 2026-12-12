@@ -1,110 +1,86 @@
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
 #include <errno.h>
+#include <getopt.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "cu.h"
 
-static int ln_errno(int ret) {
-    if (ret >= 0) return 0;
-    if (errno) return errno;
-    return -ret;
-}
+static int verbose, overwrite, symbolic;
 
-static int ln_one(const char *target, const char *linkpath, int symbolic, int force) {
-    char tgt[256];
-    char lnk[256];
-    int ret;
+static int ln_one(const char *src, const char *dst) {
+    struct stat input, output;
+    int exists, source_exists;
 
-    if (cu_path_abs(linkpath, lnk, sizeof(lnk)) < 0) {
-        fprintf(stderr, "ln: invalid path '%s'\n", linkpath);
-        return 1;
-    }
-    if (symbolic) {
-        if (force) vfs_unlink(lnk);
-        ret = symlink(target, lnk);
-        if (ret < 0) {
-            fprintf(stderr, "ln: cannot create symlink '%s': %s\n", lnk, strerror(ln_errno(ret)));
-            return 1;
+    source_exists = !lstat(src, &input);
+    if (!symbolic && !source_exists) goto fail;
+    exists = !lstat(dst, &output);
+    if (!exists && errno != ENOENT) goto fail;
+    if (exists) {
+        if (!overwrite) {
+            errno = EEXIST;
+            goto fail;
         }
-        return 0;
+        if (S_ISDIR(output.st_mode) || !strcmp(src, dst) ||
+            (source_exists && input.st_dev == output.st_dev && input.st_ino == output.st_ino)) {
+            errno = EINVAL;
+            goto fail;
+        }
+        if (overwrite == 'i' && !cu_confirm("ln: replace", dst)) return 0;
     }
-    if (cu_path_abs(target, tgt, sizeof(tgt)) < 0) {
-        fprintf(stderr, "ln: invalid path '%s'\n", target);
-        return 1;
-    }
-    if (force) vfs_unlink(lnk);
-    ret = link(tgt, lnk);
-    if (ret < 0) {
-        fprintf(stderr, "ln: cannot create link '%s': %s\n", lnk, strerror(ln_errno(ret)));
-        return 1;
-    }
+    if (!exists) {
+        if (symbolic ? symlink(src, dst) : link(src, dst)) goto fail;
+    } else if (cu_replace_link(src, dst, symbolic)) goto fail;
+    if (verbose) printf("'%s' -> '%s'\n", src, dst);
     return 0;
-}
 
-static int ln_is_dir(const char *path) {
-    char abs[256];
-    int fd;
-    uint64_t size, type;
-
-    if (cu_path_abs(path, abs, sizeof(abs)) < 0) return 0;
-    fd = vfs_open(abs, 0);
-    if (fd < 0) return 0;
-    size = 0;
-    type = 0;
-    vfs_stat(fd, &size, &type);
-    vfs_close_fd(fd);
-    return ((type & 0x07) == 0x02) || (type & 0x08);
+fail:
+    fprintf(stderr, "ln: '%s' -> '%s': %s\n", src, dst, strerror(errno));
+    return 1;
 }
 
 int cmd_ln(int argc, char **argv) {
-    int symbolic, force, i, nsrc, rc;
-    const char *dst;
-    char dest[256];
-    const char *base;
+    static const struct option options[] = {
+        {"symbolic", no_argument, NULL, 's'},
+        {"interactive", no_argument, NULL, 'i'},
+        {"force", no_argument, NULL, 'f'},
+        {"verbose", no_argument, NULL, 'v'},
+        {"target-directory", required_argument, NULL, 't'},
+        {"no-target-directory", no_argument, NULL, 'T'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    int c, direct;
+    const char *dir;
 
-    symbolic = 0;
-    force = 0;
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: ln [-s] [-f] <target> <link>");
-            puts("       ln [-s] [-f] <target>... <dir>");
-            puts("Create hard or symbolic links.");
+    dir = NULL;
+    direct = 0;
+    while ((c = getopt_long(argc, argv, "sifvt:Th", options, NULL)) != -1) {
+        if (c == 's') symbolic = 1;
+        else if (c == 'i' || c == 'f') overwrite = c;
+        else if (c == 'v') verbose = 1;
+        else if (c == 't') dir = optarg;
+        else if (c == 'T') direct = 1;
+        else if (c == 'h') {
+            puts("Usage: ln [OPTIONS] SOURCE [DEST]\n"
+                 "       ln [OPTIONS] SOURCE... DIRECTORY\n"
+                 "       ln [OPTIONS] -t DIR SOURCE...\n"
+                 "Create hard links by default. Omit DEST to link in the current directory.\n"
+                 "\n"
+                 "  -s, --symbolic              Create symbolic links instead of hard links\n"
+                 "  -i, --interactive           Ask before replacing an existing file\n"
+                 "  -f, --force                 Replace existing files without prompting\n"
+                 "  -t, --target-directory DIR  Link all sources into DIR\n"
+                 "  -T, --no-target-directory   Treat DEST as a literal path\n"
+                 "  -v, --verbose               Show each link created\n"
+                 "  -h, --help                  Show this help\n"
+                 "\n"
+                 "A relative symbolic link is resolved from the directory containing the link.\n"
+                 "Example: ln -s ../notes.txt docs/notes.txt");
             return 0;
-        }
-        if (strcmp(argv[i], "--symbolic") == 0) { symbolic = 1; continue; }
-        if (strcmp(argv[i], "--force") == 0) { force = 1; continue; }
-        if (argv[i][0] == '-') {
-            const char *p;
-            for (p = argv[i] + 1; *p; p++) {
-                if (*p == 's') symbolic = 1;
-                else if (*p == 'f') force = 1;
-            }
-            continue;
-        }
-        break;
+        } else return 1;
     }
-
-    nsrc = 0;
-    for (; i + nsrc < argc; nsrc++) ;
-    if (nsrc < 2) {
-        fprintf(stderr, "Usage: ln [-s] [-f] <target> <link>\n");
-        return 1;
-    }
-
-    dst = argv[argc - 1];
-    if (nsrc > 2 || ln_is_dir(dst)) {
-        if (!ln_is_dir(dst)) {
-            fprintf(stderr, "ln: '%s' is not a directory\n", dst);
-            return 1;
-        }
-        rc = 0;
-        for (; i < argc - 1; i++) {
-            base = cu_basename(argv[i]);
-            if (!*base) base = argv[i];
-            snprintf(dest, sizeof(dest), "%s/%s", dst, base);
-            if (ln_one(argv[i], dest, symbolic, force)) rc = 1;
-        }
-        return rc;
-    }
-    return ln_one(argv[i], dst, symbolic, force);
+    if (!dir && argc - optind == 1) dir = ".";
+    return cu_targets("ln", argc - optind, argv + optind, dir, direct, ln_one);
 }

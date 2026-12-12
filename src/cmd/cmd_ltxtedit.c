@@ -3,11 +3,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <termios.h>
+#include <poll.h>
 #include "cu.h"
 
-#define LTXT_MAX_LINES    8192
-#define LTXT_MAX_LINE_LEN 1024
-#define LTXT_MAX_TABS     8
+#include <errno.h>
+#include <limits.h>
 #define LTXT_MAX_CMD      256
 #define LTXT_GUTTER_WIDTH 6
 
@@ -38,11 +38,11 @@ struct ltxt_buf {
     int scroll_x;
     int modified;
     char filename[256];
-    int active;
+    int capacity;
 };
 
 struct ltxt_state {
-    struct ltxt_buf tabs[LTXT_MAX_TABS];
+    struct ltxt_buf *tabs;
     int num_tabs;
     int cur_tab;
     int screen_rows;
@@ -56,9 +56,7 @@ struct ltxt_state {
     int quit_count;
     char replace_buf[LTXT_MAX_CMD];
     int replace_len;
-    int title_dirty;
-    char title_cache[2048];
-    int title_cache_len;
+    int readonly;
     char msg[128];
     int msg_len;
 };
@@ -69,25 +67,34 @@ static struct termios orig_termios;
 static int raw_mode_on = 0;
 
 static void ltxt_write(const char *s, int len) {
-    write(STDOUT_FILENO, s, len);
+    ssize_t n;
+
+    while (len > 0) {
+        n = write(STDOUT_FILENO, s, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        s += n;
+        len -= n;
+    }
 }
 
 static void ltxt_puts(const char *s) {
     ltxt_write(s, strlen(s));
 }
 
-static void ltxt_enable_raw(void) {
+static int ltxt_enable_raw(void) {
     struct termios raw;
 
-    tcgetattr(STDIN_FILENO, &orig_termios);
+    if (tcgetattr(STDIN_FILENO, &orig_termios)) return -1;
     raw = orig_termios;
     raw.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
     raw.c_oflag &= ~(OPOST);
     raw.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, 0, &raw);
+    if (tcsetattr(STDIN_FILENO, 0, &raw)) return -1;
     raw_mode_on = 1;
+    return 0;
 }
 
 static void ltxt_disable_raw(void) {
@@ -97,20 +104,26 @@ static void ltxt_disable_raw(void) {
     }
 }
 
+static int ltxt_read_sequence(char *c) {
+    struct pollfd input = {STDIN_FILENO, POLLIN, 0};
+
+    return poll(&input, 1, 100) > 0 && read(STDIN_FILENO, c, 1) == 1;
+}
+
 static int ltxt_read_key(void) {
     char c;
     int n;
+    char seq[4];
 
-    n = read(STDIN_FILENO, &c, 1);
+    do n = read(STDIN_FILENO, &c, 1); while (n < 0 && errno == EINTR);
     if (n <= 0) return -1;
 
     if (c == '\x1b') {
-        char seq[4];
-        if (read(STDIN_FILENO, &seq[0], 1) != 1) return '\x1b';
-        if (read(STDIN_FILENO, &seq[1], 1) != 1) return '\x1b';
+        if (!ltxt_read_sequence(&seq[0])) return '\x1b';
+        if (!ltxt_read_sequence(&seq[1])) return '\x1b';
         if (seq[0] == '[') {
             if (seq[1] >= '0' && seq[1] <= '9') {
-                if (read(STDIN_FILENO, &seq[2], 1) != 1) return '\x1b';
+                if (!ltxt_read_sequence(&seq[2])) return '\x1b';
                 if (seq[2] == '~') {
                     switch (seq[1]) {
                     case '1': return 1000;
@@ -149,34 +162,40 @@ static void ltxt_get_screen_size(void) {
     }
 }
 
-static void ltxt_line_init(struct ltxt_line *l) {
-    l->cap = 128;
-    l->data = malloc(l->cap);
-    l->data[0] = '\0';
-    l->len = 0;
+static void ltxt_message(const char *msg) {
+    snprintf(E.msg, sizeof(E.msg), "%s", msg);
+    E.msg_len = strlen(E.msg);
 }
 
-static void ltxt_line_ensure(struct ltxt_line *l, int need) {
-    int newcap;
+static int ltxt_line_ensure(struct ltxt_line *l, size_t need) {
+    size_t cap;
+    char *data;
 
-    if (l->cap >= need) return;
-    newcap = l->cap;
-    while (newcap < need) newcap *= 2;
-    l->data = realloc(l->data, newcap);
-    l->cap = newcap;
+    if (need <= (size_t)l->cap) return 0;
+    cap = (size_t)l->cap * 2;
+    if (cap < need || cap > INT_MAX) cap = need;
+    data = cap <= INT_MAX ? realloc(l->data, cap) : NULL;
+    if (!data) {
+        ltxt_message("Cannot grow line");
+        return -1;
+    }
+    l->data = data;
+    l->cap = cap;
+    return 0;
 }
 
-static void ltxt_line_insert(struct ltxt_line *l, int pos, char c) {
+static int ltxt_line_insert(struct ltxt_line *l, int pos, char c) {
     int i;
 
     if (pos < 0) pos = 0;
     if (pos > l->len) pos = l->len;
-    ltxt_line_ensure(l, l->len + 2);
+    if (ltxt_line_ensure(l, (size_t)l->len + 2)) return -1;
     for (i = l->len; i > pos; i--)
         l->data[i] = l->data[i - 1];
     l->data[pos] = c;
     l->len++;
     l->data[l->len] = '\0';
+    return 0;
 }
 
 static void ltxt_line_delete(struct ltxt_line *l, int pos) {
@@ -189,41 +208,38 @@ static void ltxt_line_delete(struct ltxt_line *l, int pos) {
     l->data[l->len] = '\0';
 }
 
-static void ltxt_buf_init(struct ltxt_buf *b) {
-    memset(b, 0, sizeof(*b));
-    b->lines = malloc(sizeof(struct ltxt_line) * 16);
-    b->num_lines = 1;
-    ltxt_line_init(&b->lines[0]);
-    b->active = 1;
-}
-
 static void ltxt_buf_free(struct ltxt_buf *b) {
     int i;
 
     for (i = 0; i < b->num_lines; i++)
         free(b->lines[i].data);
     free(b->lines);
-    b->active = 0;
 }
 
-static void ltxt_buf_insert_line(struct ltxt_buf *b, int at) {
-    int i;
-    int newcap;
-    struct ltxt_line *newlines;
+static int ltxt_buf_insert_line(struct ltxt_buf *b, int at, const char *data, size_t len) {
+    struct ltxt_line *lines;
+    int cap;
+    char *copy;
 
-    if (at < 0) at = 0;
-    if (at > b->num_lines) at = b->num_lines;
-
-    newcap = b->num_lines + 1;
-    newlines = malloc(sizeof(struct ltxt_line) * (newcap + 16));
-    for (i = 0; i < at; i++)
-        newlines[i] = b->lines[i];
-    ltxt_line_init(&newlines[at]);
-    for (i = at; i < b->num_lines; i++)
-        newlines[i + 1] = b->lines[i];
-    free(b->lines);
-    b->lines = newlines;
+    if (len >= INT_MAX) return -1;
+    if (b->num_lines == b->capacity) {
+        if (b->capacity > INT_MAX / 2) return -1;
+        cap = b->capacity ? b->capacity * 2 : 16;
+        lines = realloc(b->lines, sizeof(*lines) * cap);
+        if (!lines) return -1;
+        b->lines = lines;
+        b->capacity = cap;
+    }
+    copy = malloc(len + 1);
+    if (!copy) return -1;
+    memcpy(copy, data, len);
+    copy[len] = '\0';
+    memmove(b->lines + at + 1, b->lines + at, (b->num_lines - at) * sizeof(*lines));
+    b->lines[at].data = copy;
+    b->lines[at].len = len;
+    b->lines[at].cap = len + 1;
     b->num_lines++;
+    return 0;
 }
 
 static void ltxt_buf_delete_line(struct ltxt_buf *b, int at) {
@@ -237,85 +253,70 @@ static void ltxt_buf_delete_line(struct ltxt_buf *b, int at) {
     b->num_lines--;
 }
 
-static int ltxt_buf_load(struct ltxt_buf *b, const char *path) {
-    int fd;
-    int rd;
-    int i;
-    char fbuf[512];
-    char linebuf[LTXT_MAX_LINE_LEN];
-    int lpos;
+static int ltxt_new_tab(const char *path) {
+    struct ltxt_buf *tabs, *b;
+    FILE *fp;
+    char *line;
+    size_t cap;
+    ssize_t n;
+    int newline, failed;
 
-    strncpy(b->filename, path, sizeof(b->filename) - 1);
-    b->filename[sizeof(b->filename) - 1] = '\0';
-
-    fd = vfs_open(path, 0);
-    if (fd < 0) {
-        if (b->num_lines == 0)
-            ltxt_buf_insert_line(b, 0);
-        return 0;
-    }
-
-    for (i = 0; i < b->num_lines; i++)
-        free(b->lines[i].data);
-    free(b->lines);
-    b->lines = malloc(sizeof(struct ltxt_line) * 16);
-    b->num_lines = 0;
-
-    lpos = 0;
-    while ((rd = vfs_read_fd(fd, fbuf, sizeof(fbuf))) > 0) {
-        for (i = 0; i < rd; i++) {
-            if (fbuf[i] == '\n' || lpos >= LTXT_MAX_LINE_LEN - 1) {
-                linebuf[lpos] = '\0';
-                ltxt_buf_insert_line(b, b->num_lines);
-                ltxt_line_ensure(&b->lines[b->num_lines - 1], lpos + 1);
-                memcpy(b->lines[b->num_lines - 1].data, linebuf, lpos + 1);
-                b->lines[b->num_lines - 1].len = lpos;
-                lpos = 0;
-            } else {
-                linebuf[lpos++] = fbuf[i];
+    if (path && (!*path || strlen(path) >= sizeof(b->filename))) return -1;
+    tabs = realloc(E.tabs, (E.num_tabs + 1) * sizeof(*tabs));
+    if (!tabs) return -1;
+    E.tabs = tabs;
+    b = &tabs[E.num_tabs];
+    memset(b, 0, sizeof(*b));
+    newline = 1;
+    if (path) {
+        strcpy(b->filename, path);
+        fp = fopen(path, "r");
+        if (!fp && (errno != ENOENT || E.readonly)) return -1;
+        if (fp) {
+            line = NULL;
+            cap = 0;
+            while ((n = getline(&line, &cap, fp)) >= 0) {
+                newline = n && line[n - 1] == '\n';
+                if (ltxt_buf_insert_line(b, b->num_lines, line, n - newline)) break;
             }
+            free(line);
+            failed = n >= 0 || !feof(fp) || ferror(fp);
+            if (fclose(fp) || failed) goto fail;
         }
     }
+    if (newline && ltxt_buf_insert_line(b, b->num_lines, "", 0)) goto fail;
+    E.cur_tab = E.num_tabs++;
+    return 0;
+fail:
+    ltxt_buf_free(b);
+    return -1;
+}
 
-    if (lpos > 0) {
-        linebuf[lpos] = '\0';
-        ltxt_buf_insert_line(b, b->num_lines);
-        ltxt_line_ensure(&b->lines[b->num_lines - 1], lpos + 1);
-        memcpy(b->lines[b->num_lines - 1].data, linebuf, lpos + 1);
-        b->lines[b->num_lines - 1].len = lpos;
+static int ltxt_buf_save(struct ltxt_buf *b, const char *path) {
+    FILE *fp;
+    int i;
+    size_t len;
+
+    if (!path) path = b->filename;
+    if (E.readonly || !*path || strlen(path) >= sizeof(b->filename)) return -1;
+    fp = fopen(path, "w");
+    if (!fp) return -1;
+    for (i = 0; i < b->num_lines; i++) {
+        len = b->lines[i].len;
+        if (i && fputc('\n', fp) == EOF) break;
+        if (fwrite(b->lines[i].data, 1, len, fp) != len) break;
     }
-
-    vfs_close_fd(fd);
-
-    if (b->num_lines == 0) {
-        ltxt_buf_insert_line(b, 0);
-    }
-
-    b->cx = 0;
-    b->cy = 0;
-    b->scroll_y = 0;
-    b->scroll_x = 0;
+    if (fclose(fp) || i != b->num_lines) return -1;
+    if (path != b->filename) strcpy(b->filename, path);
     b->modified = 0;
     return 0;
 }
 
-static int ltxt_buf_save(struct ltxt_buf *b) {
-    int fd;
+static int ltxt_unsaved(void) {
     int i;
 
-    if (b->filename[0] == '\0') return -1;
-
-    fd = vfs_open(b->filename, 0x0001 | 0x0040 | 0x0200);
-    if (fd < 0) return -1;
-
-    for (i = 0; i < b->num_lines; i++) {
-        vfs_write_fd(fd, b->lines[i].data, b->lines[i].len);
-        if (i < b->num_lines - 1)
-            vfs_write_fd(fd, "\n", 1);
-    }
-
-    vfs_close_fd(fd);
-    b->modified = 0;
+    for (i = 0; i < E.num_tabs; i++)
+        if (E.tabs[i].modified) return 1;
     return 0;
 }
 
@@ -327,6 +328,10 @@ static void ltxt_draw_title_bar(char *abuf, int *alen) {
     int i;
     int tab;
     int used;
+    struct ltxt_buf *b;
+    const char *name;
+    int nlen;
+    int tlen;
 
     memcpy(abuf + *alen, "\x1b[7m", 4);
     *alen += 4;
@@ -335,15 +340,11 @@ static void ltxt_draw_title_bar(char *abuf, int *alen) {
     *alen += 10;
 
     used = 10;
-    for (tab = 0; tab < E.num_tabs; tab++) {
-        struct ltxt_buf *b;
-        const char *name;
-        int nlen;
-        int tlen;
-
+    for (tab = E.cur_tab; tab < E.num_tabs; tab++) {
         b = &E.tabs[tab];
         name = b->filename[0] ? b->filename : "[new]";
         nlen = strlen(name);
+        if (tab != E.cur_tab && used + (nlen > 20 ? 20 : nlen) + 6 >= E.screen_cols) break;
 
         if (tab == E.cur_tab) {
             memcpy(abuf + *alen, "\x1b[0m\x1b[7m\x1b[1m", 12);
@@ -406,6 +407,7 @@ static void ltxt_draw_status_bar(char *abuf, int *alen) {
     memcpy(abuf + *alen, "\x1b[7m", 4);
     *alen += 4;
 
+    if (llen >= (int)sizeof(left)) llen = sizeof(left) - 1;
     if (llen > E.screen_cols - 1 - rlen)
         llen = E.screen_cols - 1 - rlen;
     if (llen < 0) llen = 0;
@@ -449,6 +451,7 @@ static void ltxt_draw_prompt_bar(char *abuf, int *alen) {
     }
 
     llen = strlen(label);
+    if (llen >= E.screen_cols) llen = E.screen_cols - 1;
     memcpy(abuf + *alen, "\x1b[7m", 4);
     *alen += 4;
 
@@ -485,6 +488,15 @@ static void ltxt_draw(void) {
     int gutter;
     char posbuf[32];
     int poslen;
+    int line_x_start;
+    int line_len;
+    int draw_len;
+    char gstr[16];
+    int gn;
+    int scr_cx;
+    int scr_cy;
+    char pos[32];
+    int pn;
 
     ltxt_get_screen_size();
 
@@ -495,7 +507,8 @@ static void ltxt_draw(void) {
     vis_cols = E.screen_cols - gutter;
     if (vis_cols < 1) vis_cols = 1;
 
-    abuf = malloc((unsigned)(E.screen_rows * (E.screen_cols + 64) + 4096));
+    if ((size_t)E.screen_rows * ((size_t)E.screen_cols + 64) > INT_MAX - 4096) return;
+    abuf = malloc(E.screen_rows * (E.screen_cols + 64) + 4096);
     if (!abuf) return;
     alen = 0;
 
@@ -505,10 +518,6 @@ static void ltxt_draw(void) {
     ltxt_draw_title_bar(abuf, &alen);
 
     for (y = 0; y < text_rows; y++) {
-        int line_x_start;
-        int line_len;
-        int draw_len;
-
         poslen = snprintf(posbuf, sizeof(posbuf), "\x1b[%d;1H", y + 2);
         memcpy(abuf + alen, posbuf, poslen);
         alen += poslen;
@@ -519,9 +528,6 @@ static void ltxt_draw(void) {
         file_row = b->scroll_y + y;
 
         if (file_row < b->num_lines) {
-            char gstr[16];
-            int gn;
-
             gn = snprintf(gstr, sizeof(gstr), "%*d ", gutter - 1, file_row + 1);
 
             if (file_row == b->cy) {
@@ -565,11 +571,6 @@ static void ltxt_draw(void) {
     ltxt_draw_prompt_bar(abuf, &alen);
 
     {
-        int scr_cx;
-        int scr_cy;
-        char pos[32];
-        int pn;
-
         scr_cy = b->cy - b->scroll_y + 2;
         scr_cx = b->cx - b->scroll_x + gutter + 1;
         pn = snprintf(pos, sizeof(pos), "\x1b[%d;%dH", scr_cy, scr_cx);
@@ -592,6 +593,8 @@ static void ltxt_scroll(void) {
     b = ltxt_cur_buf();
     text_rows = E.screen_rows - 3;
     vis_cols = E.screen_cols - LTXT_GUTTER_WIDTH;
+    if (text_rows < 1) text_rows = 1;
+    if (vis_cols < 1) vis_cols = 1;
 
     if (b->cy < b->scroll_y) b->scroll_y = b->cy;
     if (b->cy >= b->scroll_y + text_rows) b->scroll_y = b->cy - text_rows + 1;
@@ -613,9 +616,8 @@ static void ltxt_insert_char(int c) {
     struct ltxt_buf *b;
 
     b = ltxt_cur_buf();
-    ltxt_line_insert(&b->lines[b->cy], b->cx, (char)c);
+    if (ltxt_line_insert(&b->lines[b->cy], b->cx, (char)c)) return;
     b->cx++;
-    if (!b->modified) E.title_dirty = 1;
     b->modified = 1;
 }
 
@@ -624,21 +626,18 @@ static void ltxt_insert_newline(void) {
     int rest_len;
 
     b = ltxt_cur_buf();
-    ltxt_buf_insert_line(b, b->cy + 1);
-
     rest_len = b->lines[b->cy].len - b->cx;
+    if (ltxt_buf_insert_line(b, b->cy + 1, b->lines[b->cy].data + b->cx, rest_len)) {
+        ltxt_message("Cannot insert line");
+        return;
+    }
     if (rest_len > 0) {
-        ltxt_line_ensure(&b->lines[b->cy + 1], rest_len + 1);
-        memcpy(b->lines[b->cy + 1].data, b->lines[b->cy].data + b->cx, rest_len);
-        b->lines[b->cy + 1].len = rest_len;
-        b->lines[b->cy + 1].data[rest_len] = '\0';
         b->lines[b->cy].len = b->cx;
         b->lines[b->cy].data[b->cx] = '\0';
     }
 
     b->cy++;
     b->cx = 0;
-    if (!b->modified) E.title_dirty = 1;
     b->modified = 1;
 }
 
@@ -650,12 +649,10 @@ static void ltxt_delete_char(void) {
     if (b->cx > 0) {
         ltxt_line_delete(&b->lines[b->cy], b->cx - 1);
         b->cx--;
-        if (!b->modified) E.title_dirty = 1;
         b->modified = 1;
     } else if (b->cy > 0) {
         prev_len = b->lines[b->cy - 1].len;
-        ltxt_line_ensure(&b->lines[b->cy - 1],
-                         prev_len + b->lines[b->cy].len + 1);
+        if (ltxt_line_ensure(&b->lines[b->cy - 1], (size_t)prev_len + b->lines[b->cy].len + 1)) return;
         memcpy(b->lines[b->cy - 1].data + prev_len,
                b->lines[b->cy].data, b->lines[b->cy].len);
         b->lines[b->cy - 1].len += b->lines[b->cy].len;
@@ -663,7 +660,6 @@ static void ltxt_delete_char(void) {
         ltxt_buf_delete_line(b, b->cy);
         b->cy--;
         b->cx = prev_len;
-        if (!b->modified) E.title_dirty = 1;
         b->modified = 1;
     }
 }
@@ -675,18 +671,15 @@ static void ltxt_delete_forward(void) {
     b = ltxt_cur_buf();
     if (b->cx < b->lines[b->cy].len) {
         ltxt_line_delete(&b->lines[b->cy], b->cx);
-        if (!b->modified) E.title_dirty = 1;
         b->modified = 1;
     } else if (b->cy < b->num_lines - 1) {
         cur_len = b->lines[b->cy].len;
-        ltxt_line_ensure(&b->lines[b->cy],
-                         cur_len + b->lines[b->cy + 1].len + 1);
+        if (ltxt_line_ensure(&b->lines[b->cy], (size_t)cur_len + b->lines[b->cy + 1].len + 1)) return;
         memcpy(b->lines[b->cy].data + cur_len,
                b->lines[b->cy + 1].data, b->lines[b->cy + 1].len);
         b->lines[b->cy].len += b->lines[b->cy + 1].len;
         b->lines[b->cy].data[b->lines[b->cy].len] = '\0';
         ltxt_buf_delete_line(b, b->cy + 1);
-        if (!b->modified) E.title_dirty = 1;
         b->modified = 1;
     }
 }
@@ -731,14 +724,14 @@ static void ltxt_do_search(void) {
     int i;
     int j;
     int slen;
+    int start;
+    int end_j;
 
     b = ltxt_cur_buf();
     slen = E.search_len;
     if (slen <= 0) return;
 
     for (i = b->cy; i < b->num_lines; i++) {
-        int start;
-
         start = (i == b->cy) ? b->cx + 1 : 0;
         for (j = start; j <= b->lines[i].len - slen; j++) {
             if (memcmp(b->lines[i].data + j, E.search_buf, slen) == 0) {
@@ -750,8 +743,6 @@ static void ltxt_do_search(void) {
     }
 
     for (i = 0; i <= b->cy; i++) {
-        int end_j;
-
         end_j = (i == b->cy) ? b->cx : b->lines[i].len - slen;
         for (j = 0; j <= end_j; j++) {
             if (j + slen > b->lines[i].len) break;
@@ -781,7 +772,7 @@ static void ltxt_do_replace_at_cursor(void) {
     if (memcmp(l->data + b->cx, E.search_buf, slen) != 0) return;
 
     if (rlen > slen) {
-        ltxt_line_ensure(l, l->len + (rlen - slen) + 1);
+        if (ltxt_line_ensure(l, (size_t)l->len + (rlen - slen) + 1)) return;
         for (i = l->len; i >= b->cx + slen; i--)
             l->data[i + (rlen - slen)] = l->data[i];
     } else if (rlen < slen) {
@@ -796,22 +787,20 @@ static void ltxt_do_replace_at_cursor(void) {
     b->modified = 1;
 }
 
-static void ltxt_do_goto(void) {
+static void ltxt_do_goto(const char *text) {
     struct ltxt_buf *b;
-    int line;
-    int i;
+    char *end;
+    long line;
 
-    b = ltxt_cur_buf();
-    line = 0;
-    for (i = 0; i < E.prompt_len; i++) {
-        if (E.prompt_buf[i] >= '0' && E.prompt_buf[i] <= '9')
-            line = line * 10 + (E.prompt_buf[i] - '0');
+    errno = 0;
+    line = strtol(text, &end, 10);
+    if (errno || *end || line < 1) {
+        ltxt_message("Invalid line number");
+        return;
     }
-    if (line < 1) line = 1;
-    if (line > b->num_lines) line = b->num_lines;
-    b->cy = line - 1;
+    b = ltxt_cur_buf();
+    b->cy = (line > b->num_lines ? b->num_lines : line) - 1;
     b->cx = 0;
-    ltxt_clamp_cursor();
 }
 
 static void ltxt_exec_command(void) {
@@ -820,58 +809,38 @@ static void ltxt_exec_command(void) {
     b = ltxt_cur_buf();
     E.prompt_buf[E.prompt_len] = '\0';
 
+    if (E.readonly && !strncmp(E.prompt_buf, "save", 4)) {
+        ltxt_message("Read-only mode");
+        return;
+    }
     if (strcmp(E.prompt_buf, "quit") == 0) {
-        if (b->modified) {
+        if (ltxt_unsaved()) {
+            E.quit_count = 1;
             return;
         }
         E.running = 0;
     } else if (strcmp(E.prompt_buf, "quit!") == 0) {
         E.running = 0;
     } else if (strcmp(E.prompt_buf, "save") == 0) {
-        if (ltxt_buf_save(b) < 0) {
-            strncpy(E.msg, "Error: could not save file", sizeof(E.msg) - 1);
-            E.msg[sizeof(E.msg) - 1] = '\0';
-            E.msg_len = strlen(E.msg);
+        if (ltxt_buf_save(b, NULL) < 0) {
+            ltxt_message(E.readonly ? "Read-only mode" : "Could not save file");
         }
-        E.title_dirty = 1;
     } else if (strcmp(E.prompt_buf, "save-quit") == 0) {
-        if (ltxt_buf_save(b) < 0) {
-            strncpy(E.msg, "Error: could not save file", sizeof(E.msg) - 1);
-            E.msg[sizeof(E.msg) - 1] = '\0';
-            E.msg_len = strlen(E.msg);
+        if (ltxt_buf_save(b, NULL) < 0) {
+            ltxt_message(E.readonly ? "Read-only mode" : "Could not save file");
+        } else if (ltxt_unsaved()) {
+            E.quit_count = 1;
         } else {
             E.running = 0;
         }
     } else if (strncmp(E.prompt_buf, "save ", 5) == 0) {
-        strncpy(b->filename, E.prompt_buf + 5, sizeof(b->filename) - 1);
-        b->filename[sizeof(b->filename) - 1] = '\0';
-        if (ltxt_buf_save(b) < 0) {
-            strncpy(E.msg, "Error: could not save file", sizeof(E.msg) - 1);
-            E.msg[sizeof(E.msg) - 1] = '\0';
-            E.msg_len = strlen(E.msg);
+        if (ltxt_buf_save(b, E.prompt_buf + 5) < 0) {
+            ltxt_message(E.readonly ? "Read-only mode" : "Could not save file");
         }
-        E.title_dirty = 1;
     } else if (strncmp(E.prompt_buf, "open ", 5) == 0) {
-        if (E.num_tabs < LTXT_MAX_TABS) {
-            ltxt_buf_init(&E.tabs[E.num_tabs]);
-            ltxt_buf_load(&E.tabs[E.num_tabs], E.prompt_buf + 5);
-            E.cur_tab = E.num_tabs;
-            E.num_tabs++;
-            E.title_dirty = 1;
-        }
+        if (ltxt_new_tab(E.prompt_buf + 5)) ltxt_message("Could not open file");
     } else if (strncmp(E.prompt_buf, "goto ", 5) == 0) {
-        int i;
-        int line;
-
-        line = 0;
-        for (i = 5; E.prompt_buf[i]; i++) {
-            if (E.prompt_buf[i] >= '0' && E.prompt_buf[i] <= '9')
-                line = line * 10 + (E.prompt_buf[i] - '0');
-        }
-        if (line >= 1 && line <= b->num_lines) {
-            b->cy = line - 1;
-            b->cx = 0;
-        }
+        ltxt_do_goto(E.prompt_buf + 5);
     } else if (strcmp(E.prompt_buf, "help") == 0) {
         strncpy(E.msg, "quit quit! save save-quit save <file> open <file> goto <n> help", sizeof(E.msg) - 1);
         E.msg[sizeof(E.msg) - 1] = '\0';
@@ -879,17 +848,13 @@ static void ltxt_exec_command(void) {
     }
 }
 
-static void ltxt_new_tab(void) {
-    if (E.num_tabs >= LTXT_MAX_TABS) return;
-    ltxt_buf_init(&E.tabs[E.num_tabs]);
-    E.cur_tab = E.num_tabs;
-    E.num_tabs++;
-    E.title_dirty = 1;
-}
-
 static void ltxt_close_tab(void) {
     int i;
 
+    if (ltxt_cur_buf()->modified) {
+        ltxt_message("Save changes before closing this tab");
+        return;
+    }
     if (E.num_tabs <= 1) {
         E.running = 0;
         return;
@@ -899,7 +864,6 @@ static void ltxt_close_tab(void) {
         E.tabs[i] = E.tabs[i + 1];
     E.num_tabs--;
     if (E.cur_tab >= E.num_tabs) E.cur_tab = E.num_tabs - 1;
-    E.title_dirty = 1;
 }
 
 static void ltxt_process_key(int key) {
@@ -930,20 +894,15 @@ static void ltxt_process_key(int key) {
                 ltxt_do_replace_at_cursor();
                 break;
             case MODE_GOTO:
-                ltxt_do_goto();
+                ltxt_do_goto(E.prompt_buf);
                 break;
             case MODE_COMMAND:
                 ltxt_exec_command();
                 break;
             case MODE_SAVE_AS:
-                strncpy(ltxt_cur_buf()->filename, E.prompt_buf, sizeof(ltxt_cur_buf()->filename) - 1);
-                ltxt_cur_buf()->filename[sizeof(ltxt_cur_buf()->filename) - 1] = '\0';
-                if (ltxt_buf_save(ltxt_cur_buf()) < 0) {
-                    strncpy(E.msg, "Error: could not save file", sizeof(E.msg) - 1);
-                    E.msg[sizeof(E.msg) - 1] = '\0';
-                    E.msg_len = strlen(E.msg);
+                if (ltxt_buf_save(ltxt_cur_buf(), E.prompt_buf) < 0) {
+                    ltxt_message(E.readonly ? "Read-only mode" : "Could not save file");
                 }
-                E.title_dirty = 1;
                 break;
             default:
                 break;
@@ -967,10 +926,15 @@ static void ltxt_process_key(int key) {
     if (key != LTXT_KEY_CTRL('q'))
         E.quit_count = 0;
     E.msg_len = 0;
+    if (E.readonly && ((key >= 32 && key <= 127) || key == 8 || key == 1003 ||
+        key == '\r' || key == '\n' || key == '\t' || key == LTXT_KEY_CTRL('r'))) {
+        ltxt_message("Read-only mode");
+        return;
+    }
 
     switch (key) {
     case LTXT_KEY_CTRL('q'):
-        if (ltxt_cur_buf()->modified && E.quit_count == 0) {
+        if (ltxt_unsaved() && E.quit_count == 0) {
             E.quit_count = 1;
             return;
         }
@@ -982,12 +946,9 @@ static void ltxt_process_key(int key) {
             E.prompt_len = 0;
             return;
         }
-        if (ltxt_buf_save(ltxt_cur_buf()) < 0) {
-            strncpy(E.msg, "Error: could not save file", sizeof(E.msg) - 1);
-            E.msg[sizeof(E.msg) - 1] = '\0';
-            E.msg_len = strlen(E.msg);
+        if (ltxt_buf_save(ltxt_cur_buf(), NULL) < 0) {
+            ltxt_message(E.readonly ? "Read-only mode" : "Could not save file");
         }
-        E.title_dirty = 1;
         break;
     case LTXT_KEY_CTRL('f'):
         E.mode = MODE_SEARCH;
@@ -1006,7 +967,7 @@ static void ltxt_process_key(int key) {
         E.prompt_len = 0;
         break;
     case LTXT_KEY_CTRL('t'):
-        ltxt_new_tab();
+        if (ltxt_new_tab(NULL)) ltxt_message("Cannot create tab");
         break;
     case LTXT_KEY_CTRL('w'):
         ltxt_close_tab();
@@ -1014,13 +975,11 @@ static void ltxt_process_key(int key) {
     case LTXT_KEY_CTRL('n'):
         if (E.cur_tab < E.num_tabs - 1) {
             E.cur_tab++;
-            E.title_dirty = 1;
         }
         break;
     case LTXT_KEY_CTRL('b'):
         if (E.cur_tab > 0) {
             E.cur_tab--;
-            E.title_dirty = 1;
         }
         break;
     case '\r':
@@ -1058,47 +1017,71 @@ static void ltxt_process_key(int key) {
 }
 
 int cmd_ltxtedit(int argc, char **argv) {
-    int i;
-    int key;
+    int i, key, rc;
+    long line;
+    char *end;
 
     memset(&E, 0, sizeof(E));
-    ltxt_get_screen_size();
-    E.running = 1;
-    E.mode = MODE_EDIT;
-
-    ltxt_buf_init(&E.tabs[0]);
-    E.num_tabs = 1;
-    E.cur_tab = 0;
-
-    if (argc >= 2) {
-        for (i = 1; i < argc && i <= LTXT_MAX_TABS; i++) {
-            if (i > 1) {
-                ltxt_buf_init(&E.tabs[E.num_tabs]);
-                E.num_tabs++;
-            }
-            ltxt_buf_load(&E.tabs[i - 1], argv[i]);
+    line = 1;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) {
+            i++;
+            break;
         }
+        if (!strcmp(argv[i], "-R") || !strcmp(argv[i], "--read-only")) E.readonly = 1;
+        else if (argv[i][0] == '+') {
+            errno = 0;
+            line = strtol(argv[i] + 1, &end, 10);
+            if (errno || *end || line < 1) {
+                fprintf(stderr, "ltxtedit: invalid line '%s'\n", argv[i]);
+                return 1;
+            }
+        } else if (argv[i][0] == '-') {
+            if (strcmp(argv[i], "-h") && strcmp(argv[i], "--help")) {
+                fprintf(stderr, "ltxtedit: unknown option '%s'\nTry 'ltxtedit --help' for usage.\n", argv[i]);
+                return 1;
+            }
+            puts("Usage: ltxtedit [OPTIONS] [+LINE] [--] [FILE]...\n"
+                 "Edit text files in tabs.\n\n"
+                 "  -R, --read-only  Open files for viewing\n"
+                 "  +LINE            Start at the given line, counting from 1\n"
+                 "  --               Treat remaining arguments as filenames\n"
+                 "  -h, --help       Show this help\n\n"
+                 "  Ctrl+S    Save the current file\n"
+                 "  Ctrl+Q    Quit\n"
+                 "  Ctrl+N/B  Switch tabs\n"
+                 "  Ctrl+P    Open the command menu");
+            return 0;
+        } else break;
     }
-
-    ltxt_enable_raw();
+    rc = 1;
+    do {
+        if (ltxt_new_tab(argv[i])) {
+            fprintf(stderr, "ltxtedit: cannot open %s\n", argv[i] ? argv[i] : "new tab");
+            goto done;
+        }
+    } while (++i < argc);
+    E.cur_tab = 0;
+    E.tabs[0].cy = (line > E.tabs[0].num_lines ? E.tabs[0].num_lines : line) - 1;
+    ltxt_get_screen_size();
+    if (ltxt_enable_raw()) {
+        perror("ltxtedit");
+        goto done;
+    }
     ltxt_puts("\x1b[?1049h\x1b[r\x1b[2J\x1b[H");
-    E.title_dirty = 1;
-
+    E.running = 1;
     while (E.running) {
         ltxt_scroll();
         ltxt_draw();
         key = ltxt_read_key();
-        if (key < 0) continue;
+        if (key < 0) break;
         ltxt_process_key(key);
     }
-
     ltxt_puts("\x1b[?1049l\x1b[2J\x1b[H");
     ltxt_disable_raw();
-
-    for (i = 0; i < E.num_tabs; i++) {
-        if (E.tabs[i].active)
-            ltxt_buf_free(&E.tabs[i]);
-    }
-
-    return 0;
+    rc = E.running;
+done:
+    for (i = 0; i < E.num_tabs; i++) ltxt_buf_free(&E.tabs[i]);
+    free(E.tabs);
+    return rc;
 }

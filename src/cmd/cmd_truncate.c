@@ -1,3 +1,5 @@
+#include <errno.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -34,6 +36,7 @@ static int truncate_parse_size(const char *text, off_t current, off_t *result)
         if (*p == 'K' || *p == 'k') multiplier = 1024ULL;
         else if (*p == 'M' || *p == 'm') multiplier = 1024ULL * 1024ULL;
         else if (*p == 'G' || *p == 'g') multiplier = 1024ULL * 1024ULL * 1024ULL;
+        else if (*p == 'T' || *p == 't') multiplier = 1ULL << 40;
         else return -1;
     }
 
@@ -53,84 +56,86 @@ static int truncate_parse_size(const char *text, off_t current, off_t *result)
     return 0;
 }
 
-int cmd_truncate(int argc, char **argv)
-{
-    const char *size_text;
-    const char *path;
+int cmd_truncate(int argc, char **argv) {
+    static const struct option options[] = {
+        {"no-create", no_argument, NULL, 'c'},
+        {"size", required_argument, NULL, 's'},
+        {"reference", required_argument, NULL, 'r'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
     struct stat st;
-    off_t size;
-    off_t current;
-    int no_create;
-    int file_count;
-    int i;
-    int fd;
-    int rc;
+    const char *size_text, *ref, *path;
+    off_t size, base;
+    int c, no_create, fd, rc;
 
-    size_text = NULL;
-    no_create = 0;
-    file_count = 0;
-    rc = 0;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: truncate [-c] -s SIZE FILE...");
-            puts("Change the size of each FILE.");
-            puts("  -c, --no-create  do not create missing files");
-            puts("  -s, --size SIZE  set or adjust the file size");
-            puts("SIZE may use K, M, or G and an optional + or - prefix.");
+    no_create = rc = 0;
+    size_text = ref = NULL;
+    base = 0;
+    while ((c = getopt_long(argc, argv, "cs:r:h", options, NULL)) != -1) {
+        if (c == 'c') no_create = 1;
+        else if (c == 's') size_text = optarg;
+        else if (c == 'r') ref = optarg;
+        else if (c == 'h') {
+            puts("Usage: truncate [OPTIONS] -s SIZE FILE...\n"
+                 "       truncate [OPTIONS] -r REF [-s SIZE] FILE...\n"
+                 "Set file lengths using -s or -r. Shrinking a file discards trailing data.\n"
+                 "\n"
+                 "  -s, --size SIZE      Set or adjust the length in bytes\n"
+                 "  -r, --reference REF  Use the length of REF as the starting size\n"
+                 "  -c, --no-create      Skip missing files\n"
+                 "  -h, --help           Show this help\n"
+                 "\n"
+                 "K, M, G and T multiply by powers of 1024. Use + or - to adjust the\n"
+                 "current size, or the size of REF when using -r. Missing files are\n"
+                 "created unless you use -c.\n"
+                 "\n"
+                 "Examples\n"
+                 "  truncate -s 1M disk.img\n"
+                 "  truncate -s +4K disk.img");
             return 0;
-        }
-        if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--no-create") == 0) {
-            no_create = 1;
-        } else if ((strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--size") == 0) && i + 1 < argc) {
-            size_text = argv[++i];
-        } else if (strncmp(argv[i], "--size=", 7) == 0) {
-            size_text = argv[i] + 7;
-        } else if (argv[i][0] == '-') {
-            fprintf(stderr, "truncate: unknown option '%s'\n", argv[i]);
-            return 1;
-        } else {
-            file_count++;
-        }
+        } else return 1;
     }
-
-    if (!size_text || file_count == 0) {
-        fprintf(stderr, "truncate: missing size or file operand\n");
+    if ((!ref && !size_text) || optind == argc) {
+        fprintf(stderr, "truncate: missing size or file operand\n"
+                        "Usage: truncate [OPTIONS] -s SIZE FILE...\n"
+                        "       truncate [OPTIONS] -r REF [-s SIZE] FILE...\n"
+                        "Try 'truncate --help' for more information.\n");
         return 1;
     }
-
-    for (i = 1; i < argc; i++) {
-        path = argv[i];
-        if (strcmp(path, "-c") == 0 || strcmp(path, "--no-create") == 0) continue;
-        if (strcmp(path, "-s") == 0 || strcmp(path, "--size") == 0) {
-            i++;
-            continue;
-        }
-        if (strncmp(path, "--size=", 7) == 0) continue;
-        if (path[0] == '-') continue;
-
-        current = 0;
-        if (stat(path, &st) < 0) {
-            if (no_create) continue;
-            fd = open(path, O_WRONLY | O_CREAT, 0666);
-            if (fd < 0) {
-                fprintf(stderr, "truncate: cannot create '%s'\n", path);
-                rc = 1;
-                continue;
-            }
-            close(fd);
-        } else {
-            current = st.st_size;
-        }
-
-        if (truncate_parse_size(size_text, current, &size) < 0) {
-            fprintf(stderr, "truncate: invalid size '%s'\n", size_text);
+    if (ref) {
+        if (stat(ref, &st)) {
+            perror(ref);
             return 1;
         }
-        if (truncate(path, size) < 0) {
-            fprintf(stderr, "truncate: cannot resize '%s'\n", path);
+        base = st.st_size;
+    }
+    if (size_text && (truncate_parse_size(size_text, base, &size) ||
+        (ref && *size_text != '+' && *size_text != '-'))) {
+        fprintf(stderr, "truncate: invalid size '%s'\n", size_text);
+        return 1;
+    }
+    for (; optind < argc; optind++) {
+        path = argv[optind];
+        fd = open(path, O_WRONLY | (no_create ? 0 : O_CREAT), 0666);
+        if (fd < 0) {
+            if (no_create && errno == ENOENT) continue;
+            perror(path);
+            rc = 1;
+            continue;
+        }
+        size = base;
+        if (fstat(fd, &st)) {
+            perror(path);
+            rc = 1;
+        } else if (size_text && truncate_parse_size(size_text, ref ? base : st.st_size, &size)) {
+            fprintf(stderr, "truncate: invalid size for '%s'\n", path);
+            rc = 1;
+        } else if (ftruncate(fd, size)) {
+            perror(path);
             rc = 1;
         }
+        if (close(fd)) rc = 1;
     }
     return rc;
 }

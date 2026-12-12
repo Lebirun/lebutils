@@ -39,6 +39,8 @@ CONFIG_FILE := $(if $(wildcard .config),.config,.config.default)
 
 -include $(CONFIG_FILE)
 
+COMMAND_TEE ?= y
+
 CONFIG_DEFINES :=
 ifeq ($(COMMAND_CAT),y)
 CONFIG_DEFINES += -DCONFIG_CMD_CAT
@@ -217,6 +219,9 @@ endif
 ifeq ($(COMMAND_WC),y)
 CONFIG_DEFINES += -DCONFIG_CMD_WC
 endif
+ifeq ($(COMMAND_TEE),y)
+CONFIG_DEFINES += -DCONFIG_CMD_TEE
+endif
 ifeq ($(COMMAND_CHROOT),y)
 CONFIG_DEFINES += -DCONFIG_CMD_CHROOT
 endif
@@ -257,7 +262,7 @@ endif
 ifeq ($(COMMAND_PWD),y)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_pwd.c
 endif
-ifeq ($(COMMAND_RM),y)
+ifneq ($(filter y,$(COMMAND_RM) $(COMMAND_USERDEL)),)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_rm.c
 endif
 ifeq ($(COMMAND_TOUCH),y)
@@ -332,11 +337,8 @@ endif
 ifeq ($(COMMAND_CHOWN),y)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_chown.c
 endif
-ifeq ($(COMMAND_INSMOD),y)
-LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_insmod.c
-endif
-ifeq ($(COMMAND_RMMOD),y)
-LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_rmmod.c
+ifneq ($(filter y,$(COMMAND_INSMOD) $(COMMAND_RMMOD) $(COMMAND_MODPROBE)),)
+LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_modules.c
 endif
 ifeq ($(COMMAND_LSMOD),y)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_lsmod.c
@@ -344,20 +346,14 @@ endif
 ifeq ($(COMMAND_MODINFO),y)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_modinfo.c
 endif
-ifeq ($(COMMAND_MODPROBE),y)
-LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_modprobe.c
-endif
 ifeq ($(COMMAND_CP),y)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_cp.c
 endif
 ifeq ($(COMMAND_MV),y)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_mv.c
 endif
-ifeq ($(COMMAND_HEAD),y)
-LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_head.c
-endif
-ifeq ($(COMMAND_TAIL),y)
-LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_tail.c
+ifneq ($(filter y,$(COMMAND_HEAD) $(COMMAND_TAIL)),)
+LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_slice.c
 endif
 ifeq ($(COMMAND_GREP),y)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_grep.c
@@ -418,6 +414,9 @@ LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_tr.c
 endif
 ifeq ($(COMMAND_WC),y)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_wc.c
+endif
+ifeq ($(COMMAND_TEE),y)
+LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_tee.c
 endif
 ifeq ($(COMMAND_CHROOT),y)
 LEBUTILS_SRCS += $(SRCDIR)/cmd/cmd_chroot.c
@@ -622,6 +621,9 @@ BIN_TARGETS += tr
 endif
 ifeq ($(COMMAND_WC),y)
 BIN_TARGETS += wc
+endif
+ifeq ($(COMMAND_TEE),y)
+BIN_TARGETS += tee
 endif
 ifeq ($(COMMAND_CHROOT),y)
 BIN_TARGETS += chroot

@@ -1,3 +1,5 @@
+#include <getopt.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +52,7 @@ static int less_add_line(struct less_lines *lines, const char *data, int length)
     int new_capacity;
 
     if (lines->count >= lines->capacity) {
+        if (lines->capacity > INT_MAX / 2) return -1;
         new_capacity = lines->capacity ? lines->capacity * 2 : 128;
         new_items = (char **)realloc(lines->items, (size_t)new_capacity * sizeof(char *));
         if (!new_items) return -1;
@@ -85,6 +88,10 @@ static int less_read_lines(FILE *file, struct less_lines *lines)
             continue;
         }
         if (length + 1 >= capacity) {
+            if (capacity > INT_MAX / 2) {
+                result = -1;
+                break;
+            }
             capacity = capacity ? capacity * 2 : 256;
             new_buffer = (char *)realloc(buffer, (size_t)capacity);
             if (!new_buffer) {
@@ -156,21 +163,24 @@ static void less_draw(struct less_lines *lines, const char *name, int top,
     fflush(stdout);
 }
 
+static const char less_keys[] =
+    "Keys\n"
+    "  Space, f, Page Down  Move forward one page\n"
+    "  b, Page Up           Move back one page\n"
+    "  j, Down, Enter       Move down one line\n"
+    "  k, Up                Move up one line\n"
+    "  g                    Jump to the first line\n"
+    "  G                    Jump to the last page\n"
+    "  h                    Show these keys\n"
+    "  q, Q                 Leave the current file";
+
 static void less_draw_help(int rows)
 {
     int i;
 
     fputs("\033[H\033[2J", stdout);
-    puts("less keys");
-    puts("");
-    puts("  Space, f, Page Down  forward one page");
-    puts("  b, Page Up           backward one page");
-    puts("  j, Down, Enter       forward one line");
-    puts("  k, Up                 backward one line");
-    puts("  g                     go to first line");
-    puts("  G                     go to last page");
-    puts("  q                     quit");
-    for (i = 10; i < rows - 1; i++) putchar('\n');
+    puts(less_keys);
+    for (i = 9; i < rows - 1; i++) putchar('\n');
     fputs("\033[7mPress any key to return\033[K\033[0m", stdout);
     fflush(stdout);
 }
@@ -200,7 +210,7 @@ static int less_read_key(int fd)
     return 0;
 }
 
-static int less_page(struct less_lines *lines, const char *name, int numbered)
+static int less_page(struct less_lines *lines, const char *name, int numbered, int quit_end)
 {
     struct termios raw;
     struct winsize size;
@@ -221,7 +231,6 @@ static int less_page(struct less_lines *lines, const char *name, int numbered)
     if (tcsetattr(less_terminal_fd, TCSANOW, &raw) < 0) return -1;
     less_terminal_active = 1;
     write(STDOUT_FILENO, "\033[?25l", sizeof("\033[?25l") - 1);
-    atexit(less_restore_terminal);
     signal(SIGINT, less_signal_handler);
     signal(SIGTERM, less_signal_handler);
 
@@ -241,6 +250,7 @@ static int less_page(struct less_lines *lines, const char *name, int numbered)
         key = less_read_key(less_terminal_fd);
         if (key == 'q' || key == 'Q') break;
         if (key == ' ' || key == 'f') {
+            if (quit_end && top == maximum_top) break;
             top += page_rows;
         } else if (key == 'b') {
             top -= page_rows;
@@ -266,61 +276,82 @@ static int less_page(struct less_lines *lines, const char *name, int numbered)
     return 0;
 }
 
-int cmd_less(int argc, char **argv)
-{
+int cmd_less(int argc, char **argv) {
+    static const struct option options[] = {
+        {"LINE-NUMBERS", no_argument, NULL, 'N'},
+        {"quit-at-eof", no_argument, NULL, 'E'},
+        {"quit-if-one-screen", no_argument, NULL, 'F'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
     struct less_lines lines;
+    struct winsize size;
     const char *path;
     FILE *file;
-    int numbered;
-    int i;
-    int result;
+    char *line;
+    size_t cap, number;
+    ssize_t n;
+    int c, numbered, quit_end, one_screen, result, rc, i, j;
 
-    memset(&lines, 0, sizeof(lines));
-    path = NULL;
-    numbered = 0;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: less [-N] [FILE]");
-            puts("View text one screen at a time.");
-            puts("  -N  display line numbers");
+    numbered = quit_end = one_screen = rc = 0;
+    while ((c = getopt_long(argc, argv, "NEFh", options, NULL)) != -1) {
+        if (c == 'N') numbered = 1;
+        else if (c == 'E') quit_end = 1;
+        else if (c == 'F') one_screen = 1;
+        else if (c == 'h') {
+            puts("Usage: less [OPTIONS] [FILE]...\n"
+                 "Page through files. Use - or omit FILE for standard input.\n"
+                 "\n"
+                 "  -N, --LINE-NUMBERS        Show line numbers\n"
+                 "  -E, --quit-at-eof         Quit when advancing past the last page\n"
+                 "  -F, --quit-if-one-screen  Print short files without opening the pager\n"
+                 "  -h, --help                Show this help\n");
+            puts(less_keys);
             return 0;
+        } else return 1;
+    }
+    atexit(less_restore_terminal);
+    i = optind;
+    do {
+        path = i < argc ? argv[i] : "-";
+        file = strcmp(path, "-") ? fopen(path, "r") : stdin;
+        if (!file) {
+            perror(path);
+            rc = 1;
+            continue;
         }
-        if (strcmp(argv[i], "-N") == 0) numbered = 1;
-        else if (argv[i][0] == '-') {
-            fprintf(stderr, "less: unknown option '%s'\n", argv[i]);
-            return 1;
-        } else if (!path) path = argv[i];
-        else {
-            fprintf(stderr, "less: extra operand '%s'\n", argv[i]);
-            return 1;
+        if (!isatty(STDOUT_FILENO) || file == stdin || !isatty(STDIN_FILENO)) {
+            line = NULL;
+            cap = number = 0;
+            while ((n = getline(&line, &cap, file)) >= 0) {
+                if (numbered) printf("%6zu  ", ++number);
+                if (fwrite(line, 1, n, stdout) != (size_t)n) break;
+            }
+            free(line);
+            if (ferror(file)) {
+                perror(path);
+                rc = 1;
+            }
+            if (file != stdin) fclose(file);
+            continue;
         }
-    }
-
-    file = path ? fopen(path, "r") : stdin;
-    if (!file) {
-        fprintf(stderr, "less: cannot open '%s'\n", path);
-        return 1;
-    }
-    result = less_read_lines(file, &lines);
-    if (file != stdin) fclose(file);
-    if (result < 0) {
-        fprintf(stderr, "less: out of memory\n");
+        memset(&lines, 0, sizeof(lines));
+        result = less_read_lines(file, &lines);
+        if (ferror(file)) result = -1;
+        fclose(file);
+        if (result < 0) {
+            fprintf(stderr, "less: cannot read '%s'\n", path);
+            rc = 1;
+        } else if (one_screen && !tcgetwinsize(0, &size) && lines.count < size.ws_row) {
+            for (j = 0; j < lines.count; j++) {
+                if (numbered) printf("%6d  ", j + 1);
+                puts(lines.items[j]);
+            }
+        } else if (less_page(&lines, path, numbered, quit_end) < 0) {
+            fprintf(stderr, "less: cannot access terminal\n");
+            rc = 1;
+        }
         less_free_lines(&lines);
-        return 1;
-    }
-
-    if (!isatty(STDOUT_FILENO) || !path) {
-        for (i = 0; i < lines.count; i++) printf("%s\n", lines.items[i]);
-        less_free_lines(&lines);
-        return 0;
-    }
-
-    result = less_page(&lines, path ? path : "standard input", numbered);
-    less_free_lines(&lines);
-    if (result < 0) {
-        fprintf(stderr, "less: cannot access terminal\n");
-        return 1;
-    }
-    return 0;
+    } while (!ferror(stdout) && ++i < argc);
+    return fflush(stdout) || ferror(stdout) || rc;
 }

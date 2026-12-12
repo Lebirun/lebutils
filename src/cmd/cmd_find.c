@@ -1,218 +1,145 @@
+#include <dirent.h>
+#include <errno.h>
+#include <fnmatch.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <fnmatch.h>
-#include <errno.h>
+#include <sys/stat.h>
 #include "cu.h"
 
-#define O_RDONLY 0
-#define O_DIRECTORY 0200000
+static const char *pattern, *pathname;
+static int name_flags, path_flags, empty, zero, depth_first, quit, finished;
+static unsigned long minimum, maximum = ULONG_MAX;
+static mode_t type;
 
-static const char *find_name;
-static int find_type;
+static int find_walk(const char *path, unsigned long depth) {
+    struct stat st;
+    struct dirent *entry;
+    DIR *dir;
+    char *child;
+    int match, descend, rc;
 
-static int find_is_dir(unsigned int etype) {
-    return ((etype & 0x07) == 0x02) || (etype & 0x08);
-}
-
-static int find_type_match(unsigned int etype) {
-    if (!find_type) return 1;
-    if (find_type == 'd') return find_is_dir(etype);
-    if (find_type == 'l') return (etype & 0x07) == 0x06;
-    if (find_type == 'f') return (etype & 0x07) == 0x01;
-    if (find_type == 'p') return (etype & 0x07) == 0x05;
-    if (find_type == 'c') return (etype & 0x07) == 0x03;
-    if (find_type == 'b') return (etype & 0x07) == 0x04;
-    if (find_type == 's') return (etype & 0x07) == 0x07;
-    return 1;
-}
-
-static int find_etype(const char *path, unsigned int *etype) {
-    int fd;
-    uint64_t size, type;
-
-    fd = vfs_open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    size = 0;
-    type = 0;
-    if (vfs_stat(fd, &size, &type) < 0) {
-        vfs_close_fd(fd);
-        return -1;
+    if (lstat(path, &st)) {
+        perror(path);
+        return 1;
     }
-    vfs_close_fd(fd);
-    *etype = (unsigned int)type;
-    return 0;
-}
-
-static void find_show(const char *path, unsigned int etype) {
-    if (!find_type_match(etype)) return;
-    if (find_name && fnmatch(find_name, cu_basename(path), 0) != 0) return;
-    puts(path);
-}
-
-static int find_grow(char **path, unsigned int *cap, unsigned int need) {
-    char *np;
-    unsigned int nc;
-
-    if (need <= *cap) return 0;
-    nc = *cap ? *cap : 256;
-    while (nc < need) nc *= 2;
-    np = (char *)realloc(*path, nc);
-    if (!np) {
-        fprintf(stderr, "find: out of memory\n");
-        return -1;
-    }
-    *path = np;
-    *cap = nc;
-    return 0;
-}
-
-static int find_walk(char **path, unsigned int *len, unsigned int *cap) {
-    int fd;
-    unsigned int idx;
-    unsigned int etype, base, nlen;
-    char name[256];
-    int rc;
-    int r;
-
-    fd = vfs_open(*path, O_RDONLY | O_DIRECTORY);
-    if (fd < 0) return 0;
+    match = depth >= minimum && (!type || (st.st_mode & S_IFMT) == type) &&
+            (!pattern || !fnmatch(pattern, cu_basename(path), name_flags)) &&
+            (!pathname || !fnmatch(pathname, path, path_flags));
+    descend = S_ISDIR(st.st_mode) && depth < maximum;
+    if (empty && !S_ISDIR(st.st_mode)) match &= S_ISREG(st.st_mode) && !st.st_size;
     rc = 0;
-    base = *len;
-    for (idx = 0; ; idx++) {
-        etype = 0;
-        r = vfs_readdir2(fd, name, sizeof(name), &etype, idx, NULL);
-        if (r == -ERANGE) continue;
-        if (r < 0) break;
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-        nlen = (unsigned int)strlen(name);
-        if (find_grow(path, cap, base + 1 + nlen + 1) < 0) {
-            rc = 1;
-            break;
+    if (match && !depth_first && !(empty && S_ISDIR(st.st_mode))) {
+        printf("%s%c", path, zero ? 0 : '\n');
+        if (quit) finished = 1;
+        match = 0;
+    }
+    if (!finished && (descend || (match && empty && S_ISDIR(st.st_mode)))) {
+        dir = opendir(path);
+        if (!dir) {
+            perror(path);
+            return 1;
         }
-        if (base == 1 && (*path)[0] == '/')
-            strcpy(*path + base, name);
-        else {
-            (*path)[base] = '/';
-            strcpy(*path + base + 1, name);
+        while (!finished) {
+            errno = 0;
+            entry = readdir(dir);
+            if (!entry) {
+                if (errno) {
+                    perror(path);
+                    rc = 1;
+                    if (empty) match = 0;
+                }
+                break;
+            }
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+            if (empty) match = 0;
+            if (!descend) break;
+            child = cu_join(path, entry->d_name);
+            if (!child) {
+                fprintf(stderr, "find: out of memory\n");
+                rc = 1;
+                break;
+            }
+            rc |= find_walk(child, depth + 1);
+            free(child);
         }
-        *len = (unsigned int)strlen(*path);
-        find_show(*path, etype);
-        if (find_is_dir(etype))
-            if (find_walk(path, len, cap)) rc = 1;
-        (*path)[base] = '\0';
-        *len = base;
+        closedir(dir);
     }
-    vfs_close_fd(fd);
+    if (!finished && match) {
+        printf("%s%c", path, zero ? 0 : '\n');
+        if (quit) finished = 1;
+    }
     return rc;
-}
-
-static int find_one(const char *arg) {
-    char *path;
-    unsigned int len, cap, etype;
-    int rc;
-
-    cap = 256;
-    path = (char *)malloc(cap);
-    if (!path) {
-        fprintf(stderr, "find: out of memory\n");
-        return 1;
-    }
-    if (cu_path_abs(arg, path, cap) < 0) {
-        fprintf(stderr, "find: invalid path '%s'\n", arg);
-        free(path);
-        return 1;
-    }
-    if (find_etype(path, &etype) < 0) {
-        fprintf(stderr, "find: cannot access '%s'\n", path);
-        free(path);
-        return 1;
-    }
-    find_show(path, etype);
-    rc = 0;
-    if (find_is_dir(etype)) {
-        len = (unsigned int)strlen(path);
-        rc = find_walk(&path, &len, &cap);
-    }
-    free(path);
-    return rc;
-}
-
-static int find_cwd(void) {
-    char *path;
-    unsigned int len, cap, etype;
-    int rc;
-
-    cap = 256;
-    path = (char *)malloc(cap);
-    if (!path) return 1;
-    if (!getcwd(path, cap)) {
-        fprintf(stderr, "find: cannot get cwd\n");
-        free(path);
-        return 1;
-    }
-    if (find_etype(path, &etype) < 0) {
-        fprintf(stderr, "find: cannot access '%s'\n", path);
-        free(path);
-        return 1;
-    }
-    find_show(path, etype);
-    rc = 0;
-    if (find_is_dir(etype)) {
-        len = (unsigned int)strlen(path);
-        rc = find_walk(&path, &len, &cap);
-    }
-    free(path);
-    return rc;
-}
-
-static int find_is_opt(const char *a) {
-    return a[0] == '-' && a[1] != '\0';
 }
 
 int cmd_find(int argc, char **argv) {
-    int i, npaths, rc;
+    static const mode_t types[] = {S_IFREG, S_IFDIR, S_IFLNK, S_IFIFO, S_IFCHR, S_IFBLK, S_IFSOCK};
+    const char *letters, *arg, *value, *pos;
+    char *end;
+    unsigned long depth;
+    int i, paths, rc, literal;
 
-    find_name = NULL;
-    find_type = 0;
-    npaths = 0;
+    letters = "fdlpcbs";
+    paths = literal = 0;
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: find [PATH...] [-name PATTERN] [-type c] [-print]");
-            puts("Walk directories and print matching entries.");
+        arg = argv[i];
+        if (literal || *arg != '-' || !arg[1]) argv[++paths] = argv[i];
+        else if (!strcmp(arg, "--")) literal = 1;
+        else if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
+            puts("Usage: find [PATH]... [TESTS] [ACTIONS]\n"
+                 "Search from PATH (default .) and print entries that pass every test.\n"
+                 "\n"
+                 "  -name GLOB    Match the entry name\n"
+                 "  -iname GLOB   Match the name ignoring case\n"
+                 "  -path GLOB    Match the full path\n"
+                 "  -ipath GLOB   Match the path ignoring case\n"
+                 "  -type TYPE    Select files (f), directories (d), links (l), pipes (p),\n"
+                 "                character devices (c), block devices (b) or sockets (s)\n"
+                 "  -empty        Match empty files or directories\n"
+                 "  -mindepth N   Skip matches above level N (starting paths are level 0)\n"
+                 "  -maxdepth N   Descend at most N levels\n"
+                 "  -depth        Visit directory contents before the directory\n"
+                 "  -print        Print each matching path on its own line (default)\n"
+                 "  -print0       End each path with a NUL byte\n"
+                 "  -quit         Stop after the first match\n"
+                 "  -h, --help    Show this help\n"
+                 "\n"
+                 "Example: find . -type f -name '*.c'");
             return 0;
-        }
-        if (strcmp(argv[i], "-name") == 0) {
-            if (++i >= argc) {
-                fprintf(stderr, "find: -name needs a pattern\n");
-                return 1;
-            }
-            find_name = argv[i];
-        } else if (strcmp(argv[i], "-type") == 0) {
-            if (++i >= argc || !argv[i][0] || argv[i][1]) {
-                fprintf(stderr, "find: -type needs one of fdlpcbs\n");
-                return 1;
-            }
-            find_type = argv[i][0];
-        } else if (strcmp(argv[i], "-print") == 0) {
-            continue;
-        } else if (find_is_opt(argv[i])) {
-            fprintf(stderr, "find: unknown option '%s'\n", argv[i]);
-            return 1;
-        } else {
-            npaths++;
+        } else if (!strcmp(arg, "-empty")) empty = 1;
+        else if (!strcmp(arg, "-depth")) depth_first = 1;
+        else if (!strcmp(arg, "-print")) zero = 0;
+        else if (!strcmp(arg, "-print0")) zero = 1;
+        else if (!strcmp(arg, "-quit")) quit = 1;
+        else {
+            if (++i == argc) goto invalid;
+            value = argv[i];
+            if (!strcmp(arg, "-name") || !strcmp(arg, "-iname")) {
+                pattern = value;
+                name_flags = arg[1] == 'i' ? FNM_CASEFOLD : 0;
+            } else if (!strcmp(arg, "-path") || !strcmp(arg, "-ipath")) {
+                pathname = value;
+                path_flags = arg[1] == 'i' ? FNM_CASEFOLD : 0;
+            } else if (!strcmp(arg, "-type")) {
+                pos = strchr(letters, *value);
+                if (!pos || !*value || value[1]) goto invalid;
+                type = types[pos - letters];
+            } else if (!strcmp(arg, "-mindepth") || !strcmp(arg, "-maxdepth")) {
+                errno = 0;
+                depth = strtoul(value, &end, 10);
+                if (*value < '0' || *value > '9' || *end || errno) goto invalid;
+                if (arg[2] == 'i') minimum = depth;
+                else maximum = depth;
+            } else goto invalid;
         }
     }
-
-    if (!npaths) return find_cwd();
-    rc = 0;
-    for (i = 1; i < argc; i++) {
-        if (find_is_opt(argv[i])) {
-            if (strcmp(argv[i], "-name") == 0 || strcmp(argv[i], "-type") == 0) i++;
-            continue;
-        }
-        if (find_one(argv[i])) rc = 1;
-    }
+    rc = paths ? 0 : find_walk(".", 0);
+    for (i = 1; i <= paths && !finished; i++) rc |= find_walk(argv[i], 0);
+    if (fflush(stdout) || ferror(stdout)) return 1;
     return rc;
+
+invalid:
+    fprintf(stderr, "find: invalid or incomplete expression '%s'\n", arg);
+    return 1;
 }

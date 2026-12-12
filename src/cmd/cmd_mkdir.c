@@ -1,80 +1,81 @@
+#include <errno.h>
+#include <getopt.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include <sys/stat.h>
 #include "cu.h"
 
-static int mkdir_recursive(const char *path) {
-    char tmp[256];
-    char *p;
-    size_t len, i;
+static int create_dir(const char *path, mode_t mode, int parents, int verbose, int exact) {
+    struct stat st;
 
-    len = strlen(path);
-    if (len >= sizeof(tmp)) return -1;
-    
-    for (i = 0; i <= len; i++) tmp[i] = path[i];
-    
-    if (tmp[len - 1] == '/') tmp[len - 1] = '\0';
-    
-    for (p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            vfs_mkdir(tmp, 0x07);
-            *p = '/';
+    if (!mkdir(path, mode)) {
+        if (exact && chmod(path, mode)) {
+            perror(path);
+            return 1;
         }
+        if (verbose) printf("created directory '%s'\n", path);
+        return 0;
     }
-    return vfs_mkdir(tmp, 0x07);
+    if (parents && !stat(path, &st) && S_ISDIR(st.st_mode)) return 0;
+    fprintf(stderr, "mkdir: cannot create '%s': %s\n", path, strerror(errno));
+    return 1;
 }
 
 int cmd_mkdir(int argc, char **argv) {
-    int parents, dir_count, i, ret, rc;
-    const char *p;
-    char path[256];
+    static const struct option options[] = {
+        {"parents", no_argument, NULL, 'p'},
+        {"mode", required_argument, NULL, 'm'},
+        {"verbose", no_argument, NULL, 'v'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    int parents, verbose, c, rc, error, explicit_mode;
+    unsigned long mode;
+    char *path, *p, *end;
 
-    parents = 0;
-    dir_count = 0;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: mkdir [-p] DIRECTORY...");
-            puts("Create directories.");
-            puts("");
-            puts("  -p         create parent directories as needed");
-            puts("  -h, --help display this help and exit");
-            return 0;
-        }
-        if (argv[i][0] == '-') {
-            for (p = argv[i] + 1; *p; p++) {
-                if (*p == 'p') parents = 1;
+    mode = 0777;
+    parents = verbose = rc = explicit_mode = 0;
+    while ((c = getopt_long(argc, argv, "pm:vh", options, NULL)) != -1) {
+        if (c == 'p') parents = 1;
+        else if (c == 'v') verbose = 1;
+        else if (c == 'm') {
+            explicit_mode = 1;
+            mode = strtoul(optarg, &end, 8);
+            if (*optarg < '0' || *optarg > '7' || *end || mode > 07777) {
+                fprintf(stderr, "mkdir: invalid mode '%s'\n", optarg);
+                return 1;
             }
-        } else {
-            dir_count++;
-        }
+        } else if (c == 'h') {
+            puts("Usage: mkdir [OPTIONS] DIRECTORY...\n"
+                 "Create one or more directories.\n"
+                 "\n"
+                 "  -p, --parents    Create missing parents and accept existing directories\n"
+                 "  -m, --mode MODE  Set permissions using an octal mode such as 755\n"
+                 "  -v, --verbose    Show each directory created\n"
+                 "  -h, --help       Show this help");
+            return 0;
+        } else return 1;
     }
-
-    if (dir_count == 0) {
-        printf("mkdir: missing operand\n");
+    if (optind == argc) {
+        fprintf(stderr, "mkdir: missing directory\n"
+                        "Usage: mkdir [OPTIONS] DIRECTORY...\n"
+                        "Try 'mkdir --help' for more information.\n");
         return 1;
     }
-
-    rc = 0;
-    for (i = 1; i < argc; i++) {
-        if (argv[i][0] == '-') continue;
-        
-        if (cu_path_abs(argv[i], path, sizeof(path)) < 0) {
-            rc = 1;
-            continue;
-        }
-
+    for (; optind < argc; optind++) {
+        path = argv[optind];
+        error = 0;
         if (parents) {
-            ret = mkdir_recursive(path);
-        } else {
-            ret = vfs_mkdir(path, 0x07);
+            for (p = path; *p; p++) {
+                if (*p != '/' || p == path || p[-1] == '/' || !p[strspn(p, "/")]) continue;
+                *p = '\0';
+                error = create_dir(path, 0777, 1, verbose, 0);
+                *p = '/';
+                if (error) break;
+            }
         }
-        
-        if (ret < 0 && !parents) {
-            printf("mkdir: cannot create directory '%s'\n", path);
-            rc = 1;
-        }
+        rc |= error || create_dir(path, mode, parents, verbose, explicit_mode);
     }
     return rc;
 }

@@ -9,27 +9,29 @@ typedef struct {
     unsigned char mac[6];
 } __attribute__((packed)) ip_neigh_t;
 
-static void ip_print_usage(void) {
-    fprintf(stderr, "Usage: ip [OPTIONS] OBJECT COMMAND\n");
-    fprintf(stderr, "Objects:\n");
-    fprintf(stderr, "  address | a            show or configure IPv4 addresses\n");
-    fprintf(stderr, "  link | l               show link layer info\n");
-    fprintf(stderr, "  route | r              show or configure the default route\n");
-    fprintf(stderr, "  neigh | n              show ARP neighbours\n");
-    fprintf(stderr, "Commands:\n");
-    fprintf(stderr, "  ip a [show] [dev IF]\n");
-    fprintf(stderr, "  ip link [show] [dev IF]\n");
-    fprintf(stderr, "  ip route [show]\n");
-    fprintf(stderr, "  ip neigh [show] [dev IF]\n");
-    fprintf(stderr, "  ip addr add ADDR/PREFIX [dev IF]\n");
-    fprintf(stderr, "  ip addr del ADDR/PREFIX [dev IF]\n");
-    fprintf(stderr, "  ip addr flush [dev IF]\n");
-    fprintf(stderr, "  ip route add default via GW [dev IF]\n");
-    fprintf(stderr, "  ip route del default\n");
-    fprintf(stderr, "Options:\n");
-    fprintf(stderr, "  -brief, -b             terse output\n");
-    fprintf(stderr, "  -4                     IPv4 only\n");
-    fprintf(stderr, "  -h, --help, help       show this help\n");
+static void ip_print_usage(FILE *out) {
+    fputs("Usage: ip [OPTIONS] OBJECT [COMMAND]\n"
+          "Show network settings or change IPv4 addresses and the default route.\n"
+          "\n"
+          "Display (show is the default)\n"
+          "  addr  [show] [dev IF]   List addresses on all interfaces or just IF\n"
+          "  link  [show] [dev IF]   Show link state and hardware addresses\n"
+          "  route [show]            Show the default gateway\n"
+          "  neigh [show] [dev IF]   List IPv4 neighbours in the ARP table\n"
+          "\n"
+          "Configure IPv4\n"
+          "  addr add|del ADDR/PREFIX [dev IF]\n"
+          "  addr flush [dev IF]\n"
+          "  route add default via GATEWAY [dev IF]\n"
+          "  route del default\n"
+          "\n"
+          "Options\n"
+          "  -b, -br, -brief, --brief  Use compact address or link output\n"
+          "  -4, -6                    Show only IPv4 or IPv6 addresses\n"
+          "  -h, --help, help          Show this help\n"
+          "\n"
+          "Use a, l, r or n for addr, link, route or neigh.\n"
+          "Examples: ip -br addr    ip -6 addr show    ip route\n", out);
 }
 
 static void ip_print_ip(unsigned long long ip) {
@@ -195,6 +197,8 @@ static void ip_print_flags(const netinfo_user_t *info) {
     }
 }
 
+static int family;
+
 static int ip_show_addr(int brief, const char *dev) {
     netinfo_user_t info;
 
@@ -205,12 +209,12 @@ static int ip_show_addr(int brief, const char *dev) {
     }
     if (brief) {
         printf("%s %s ", info.name, ip_state(&info));
-        if (info.ipv4) {
+        if (family != 6 && info.ipv4) {
             ip_print_ip(info.ipv4);
             printf("/%d", ip_prefix_from_mask((unsigned long)info.netmask));
         }
-        if (!ip_is_zero6(info.ipv6)) {
-            putchar(' ');
+        if (family != 4 && !ip_is_zero6(info.ipv6)) {
+            if (family != 6 && info.ipv4) putchar(' ');
             ip_print_ip6(info.ipv6);
             printf("/%d", info.ipv6_prefix);
         }
@@ -229,12 +233,12 @@ static int ip_show_addr(int brief, const char *dev) {
                info.mac[0], info.mac[1], info.mac[2],
                info.mac[3], info.mac[4], info.mac[5]);
     }
-    if (info.ipv4) {
+    if (family != 6 && info.ipv4) {
         printf("    inet ");
         ip_print_ip(info.ipv4);
         printf("/%d scope global %s\n", ip_prefix_from_mask((unsigned long)info.netmask), info.name);
     }
-    if (!ip_is_zero6(info.ipv6)) {
+    if (family != 4 && !ip_is_zero6(info.ipv6)) {
         printf("    inet6 ");
         ip_print_ip6(info.ipv6);
         printf("/%d scope global %s\n", info.ipv6_prefix, info.name);
@@ -494,6 +498,11 @@ static int ip_object_addr(int argc, char **argv, int pos, int brief) {
     const char *dev;
 
     if (pos < argc && (strcmp(argv[pos], "show") == 0 || strcmp(argv[pos], "list") == 0)) pos++;
+    if (family == 6 && pos < argc && (!strcmp(argv[pos], "add") || !strcmp(argv[pos], "del") ||
+        !strcmp(argv[pos], "delete") || !strcmp(argv[pos], "flush"))) {
+        fprintf(stderr, "ip: IPv6 address changes are unsupported\n");
+        return 1;
+    }
     if (pos < argc && strcmp(argv[pos], "add") == 0) return ip_addr_add(argc, argv, pos + 1);
     if (pos < argc && (strcmp(argv[pos], "del") == 0 || strcmp(argv[pos], "delete") == 0))
         return ip_addr_del(argc, argv, pos + 1);
@@ -619,29 +628,35 @@ int cmd_ip(int argc, char **argv) {
     pos = 1;
     while (pos < argc && argv[pos][0] == '-') {
         if (strcmp(argv[pos], "-h") == 0 || strcmp(argv[pos], "--help") == 0) {
-            ip_print_usage();
+            ip_print_usage(stdout);
             return 0;
         }
-        if (strcmp(argv[pos], "-brief") == 0 || strcmp(argv[pos], "-b") == 0) {
+        if (!strcmp(argv[pos], "--brief") || !strcmp(argv[pos], "-br") || strcmp(argv[pos], "-brief") == 0 || strcmp(argv[pos], "-b") == 0) {
             brief = 1;
-        } else if (strcmp(argv[pos], "-4") == 0) {
-        } else if (strcmp(argv[pos], "-6") == 0) {
-            fprintf(stderr, "ip: IPv6 is not supported\n");
-            return 1;
+        } else if (!strcmp(argv[pos], "-4") || !strcmp(argv[pos], "-6")) {
+            family = argv[pos][1] - '0';
+        } else if (!strcmp(argv[pos], "--")) {
+            pos++;
+            break;
         } else {
             fprintf(stderr, "ip: unknown option '%s'\n", argv[pos]);
-            ip_print_usage();
+            fprintf(stderr, "Try 'ip --help' for available objects and options.\n");
             return 1;
         }
         pos++;
     }
     if (pos >= argc) {
-        ip_print_usage();
+        ip_print_usage(stderr);
         return 1;
     }
     if (strcmp(argv[pos], "help") == 0) {
-        ip_print_usage();
+        ip_print_usage(stdout);
         return 0;
+    }
+    if (family == 6 && strcmp(argv[pos], "address") && strcmp(argv[pos], "addr") &&
+        strcmp(argv[pos], "a") && strcmp(argv[pos], "link") && strcmp(argv[pos], "l")) {
+        fprintf(stderr, "ip: IPv6 is supported for address and link display only\n");
+        return 1;
     }
     if (strcmp(argv[pos], "address") == 0 || strcmp(argv[pos], "addr") == 0 ||
         strcmp(argv[pos], "a") == 0)
@@ -655,6 +670,6 @@ int cmd_ip(int argc, char **argv) {
         strcmp(argv[pos], "neighbor") == 0 || strcmp(argv[pos], "n") == 0)
         return ip_object_neigh(argc, argv, pos + 1, brief);
     fprintf(stderr, "ip: unknown object '%s'\n", argv[pos]);
-    ip_print_usage();
+    fprintf(stderr, "Try 'ip --help' for available objects and options.\n");
     return 1;
 }

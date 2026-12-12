@@ -1,184 +1,186 @@
+#include <ctype.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "cu.h"
 
-#define DIFF_MAX_LINES 2048
-
-struct diff_lines {
-    char **items;
-    int count;
-    int capacity;
+struct diff_line {
+    char *data;
+    size_t len;
 };
 
-static void diff_free_lines(struct diff_lines *lines)
-{
-    int i;
+struct diff_lines {
+    struct diff_line *items;
+    size_t count;
+};
 
-    if (!lines) return;
-    for (i = 0; i < lines->count; i++) free(lines->items[i]);
+static int ignore_case, ignore_space;
+
+static int equal(struct diff_line a, struct diff_line b) {
+    size_t i, j;
+    unsigned char x, y;
+
+    if (!ignore_case && !ignore_space)
+        return a.len == b.len && !memcmp(a.data, b.data, a.len);
+    i = j = 0;
+    for (;;) {
+        if (ignore_space) {
+            while (i < a.len && isspace((unsigned char)a.data[i])) i++;
+            while (j < b.len && isspace((unsigned char)b.data[j])) j++;
+        }
+        if (i == a.len || j == b.len) return i == a.len && j == b.len;
+        x = a.data[i++];
+        y = b.data[j++];
+        if (ignore_case) {
+            x = tolower(x);
+            y = tolower(y);
+        }
+        if (x != y) return 0;
+    }
+}
+
+static int diff_brief(const char *a, const char *b) {
+    FILE *left, *right;
+    int x, y, rc;
+
+    left = strcmp(a, "-") ? fopen(a, "rb") : stdin;
+    if (!left) {
+        perror(a);
+        return 2;
+    }
+    right = strcmp(b, "-") ? fopen(b, "rb") : stdin;
+    if (!right) {
+        perror(b);
+        if (left != stdin) fclose(left);
+        return 2;
+    }
+    do {
+        x = getc_unlocked(left);
+        y = getc_unlocked(right);
+    } while (x == y && x != EOF);
+    rc = x != y;
+    if (ferror(left) || ferror(right)) {
+        fprintf(stderr, "diff: read error\n");
+        rc = 2;
+    }
+    if (left != stdin) fclose(left);
+    if (right != stdin) fclose(right);
+    return rc;
+}
+
+static void diff_free_lines(struct diff_lines *lines) {
+    size_t i;
+
+    for (i = 0; i < lines->count; i++) free(lines->items[i].data);
     free(lines->items);
-    lines->items = NULL;
-    lines->count = 0;
-    lines->capacity = 0;
 }
 
-static int diff_add_line(struct diff_lines *lines, const char *data, int length)
-{
-    char **new_items;
-    char *line;
-    int new_capacity;
-
-    if (lines->count >= DIFF_MAX_LINES) return -2;
-    if (lines->count >= lines->capacity) {
-        new_capacity = lines->capacity ? lines->capacity * 2 : 64;
-        new_items = (char **)realloc(lines->items, (size_t)new_capacity * sizeof(char *));
-        if (!new_items) return -1;
-        lines->items = new_items;
-        lines->capacity = new_capacity;
-    }
-    line = (char *)malloc((size_t)length + 1);
-    if (!line) return -1;
-    memcpy(line, data, (size_t)length);
-    line[length] = '\0';
-    lines->items[lines->count++] = line;
-    return 0;
-}
-
-static int diff_read_lines(const char *path, struct diff_lines *lines)
-{
+static int diff_read_lines(const char *path, struct diff_lines *lines) {
     FILE *file;
-    char *buffer;
-    char *new_buffer;
-    int capacity;
-    int length;
-    int c;
-    int result;
+    char *buf;
+    struct diff_line *grown, *line;
+    ssize_t n;
+    size_t cap, size;
+    int rc;
 
-    file = strcmp(path, "-") == 0 ? stdin : fopen(path, "r");
+    file = !strcmp(path, "-") ? stdin : fopen(path, "r");
     if (!file) return -1;
-
-    buffer = NULL;
-    capacity = 0;
-    length = 0;
-    result = 0;
-    while ((c = fgetc(file)) != EOF) {
-        if (length + 1 >= capacity) {
-            capacity = capacity ? capacity * 2 : 256;
-            new_buffer = (char *)realloc(buffer, (size_t)capacity);
-            if (!new_buffer) {
-                result = -1;
-                break;
-            }
-            buffer = new_buffer;
+    cap = size = 0;
+    buf = NULL;
+    rc = -1;
+    while ((n = getline(&buf, &size, file)) >= 0) {
+        if (lines->count == cap) {
+            if (cap > SIZE_MAX / 2 / sizeof(*grown)) goto done;
+            cap = cap ? cap * 2 : 32;
+            grown = realloc(lines->items, cap * sizeof(*grown));
+            if (!grown) goto done;
+            lines->items = grown;
         }
-        buffer[length++] = (char)c;
-        if (c == '\n') {
-            result = diff_add_line(lines, buffer, length);
-            length = 0;
-            if (result < 0) break;
-        }
+        line = &lines->items[lines->count];
+        line->data = malloc(n);
+        if (!line->data) goto done;
+        memcpy(line->data, buf, n);
+        line->len = n;
+        lines->count++;
     }
-    if (result == 0 && length > 0) result = diff_add_line(lines, buffer, length);
-    free(buffer);
+    if (!ferror(file) && feof(file)) rc = 0;
+done:
+    free(buf);
     if (file != stdin) fclose(file);
-    return result;
+    return rc;
 }
 
-static void diff_print_range(int first, int last)
+static void diff_print_range(size_t first, size_t last)
 {
-    if (first == last) printf("%d", first);
-    else printf("%d,%d", first, last);
+    if (first == last) printf("%zu", first);
+    else printf("%zu,%zu", first, last);
 }
 
-static void diff_print_line(const char *prefix, const char *line)
+static void diff_print_line(const char *prefix, struct diff_line line)
 {
-    size_t length;
-
     fputs(prefix, stdout);
-    fputs(line, stdout);
-    length = strlen(line);
-    if (length == 0 || line[length - 1] != '\n') {
+    fwrite(line.data, 1, line.len, stdout);
+    if (!line.len || line.data[line.len - 1] != '\n') {
         putchar('\n');
         puts("\\ No newline at end of file");
     }
 }
 
-static int diff_compare(const char *left_name, const char *right_name,
-                        struct diff_lines *left, struct diff_lines *right,
-                        int brief)
-{
-    unsigned short *table;
-    size_t columns;
-    size_t cells;
-    int i;
-    int j;
-    int left_start;
-    int right_start;
-    int removed;
-    int added;
-    int different;
+static int diff_compare(struct diff_lines *left, struct diff_lines *right, int brief) {
+    size_t *row;
+    unsigned char *down;
+    size_t first, last, end, columns, cells, diagonal, prev, index;
+    size_t i, j, left_start, right_start, removed, added;
 
-    columns = (size_t)right->count + 1;
-    cells = ((size_t)left->count + 1) * columns;
-    table = (unsigned short *)calloc(cells, sizeof(unsigned short));
-    if (!table) {
-        fprintf(stderr, "diff: out of memory\n");
-        return 2;
+    first = 0;
+    last = left->count;
+    end = right->count;
+    while (first < last && first < end && equal(left->items[first], right->items[first])) first++;
+    if (first == last && first == end) return 0;
+    if (brief) return 1;
+    while (last > first && end > first && equal(left->items[last - 1], right->items[end - 1])) {
+        last--;
+        end--;
     }
-
-    for (i = left->count - 1; i >= 0; i--) {
-        for (j = right->count - 1; j >= 0; j--) {
-            if (strcmp(left->items[i], right->items[j]) == 0) {
-                table[(size_t)i * columns + (size_t)j] =
-                    (unsigned short)(table[(size_t)(i + 1) * columns + (size_t)(j + 1)] + 1);
-            } else if (table[(size_t)(i + 1) * columns + (size_t)j] >=
-                       table[(size_t)i * columns + (size_t)(j + 1)]) {
-                table[(size_t)i * columns + (size_t)j] =
-                    table[(size_t)(i + 1) * columns + (size_t)j];
-            } else {
-                table[(size_t)i * columns + (size_t)j] =
-                    table[(size_t)i * columns + (size_t)(j + 1)];
-            }
+    columns = end - first;
+    if (columns && last - first > (SIZE_MAX - 7) / columns) goto nomem;
+    cells = (last - first) * columns;
+    down = calloc(cells / 8 + 1, 1);
+    row = calloc(columns + 1, sizeof(*row));
+    if (!row || !down) {
+        free(row);
+        free(down);
+        goto nomem;
+    }
+    for (i = last; i > first; i--) {
+        diagonal = 0;
+        for (j = columns; j > 0; j--) {
+            prev = row[j - 1];
+            if (equal(left->items[i - 1], right->items[first + j - 1])) row[j - 1] = diagonal + 1;
+            else if (prev >= row[j]) {
+                index = (i - first - 1) * columns + j - 1;
+                down[index / 8] |= 1u << (index % 8);
+            } else row[j - 1] = row[j];
+            diagonal = prev;
         }
     }
-
-    different = table[0] != (unsigned short)left->count || left->count != right->count;
-    if (!different) {
-        free(table);
-        return 0;
-    }
-    if (brief) {
-        printf("Files %s and %s differ\n", left_name, right_name);
-        free(table);
-        return 1;
-    }
-
-    i = 0;
-    j = 0;
-    while (i < left->count || j < right->count) {
-        if (i < left->count && j < right->count &&
-            strcmp(left->items[i], right->items[j]) == 0) {
+    free(row);
+    i = j = first;
+    while (i < last || j < end) {
+        if (i < last && j < end && equal(left->items[i], right->items[j])) {
             i++;
             j++;
             continue;
         }
-
         left_start = i;
         right_start = j;
-        while (i < left->count || j < right->count) {
-            if (i < left->count && j < right->count &&
-                strcmp(left->items[i], right->items[j]) == 0) break;
-            if (j >= right->count ||
-                (i < left->count &&
-                 table[(size_t)(i + 1) * columns + (size_t)j] >=
-                 table[(size_t)i * columns + (size_t)(j + 1)])) {
-                i++;
-            } else {
-                j++;
-            }
+        while (i < last || j < end) {
+            if (i < last && j < end && equal(left->items[i], right->items[j])) break;
+            index = (i - first) * columns + j - first;
+            if (j == end || (i < last && (down[index / 8] & (1u << (index % 8))))) i++;
+            else j++;
         }
-
         removed = i - left_start;
         added = j - right_start;
         if (removed > 0 && added > 0) {
@@ -193,11 +195,11 @@ static int diff_compare(const char *left_name, const char *right_name,
                 diff_print_line("> ", right->items[added]);
         } else if (removed > 0) {
             diff_print_range(left_start + 1, i);
-            printf("d%d\n", right_start);
+            printf("d%zu\n", right_start);
             for (removed = left_start; removed < i; removed++)
                 diff_print_line("< ", left->items[removed]);
         } else {
-            printf("%da", left_start);
+            printf("%zua", left_start);
             diff_print_range(right_start + 1, j);
             putchar('\n');
             for (added = right_start; added < j; added++)
@@ -205,72 +207,63 @@ static int diff_compare(const char *left_name, const char *right_name,
         }
     }
 
-    free(table);
+    free(down);
     return 1;
+nomem:
+    fprintf(stderr, "diff: out of memory\n");
+    return 2;
 }
 
-int cmd_diff(int argc, char **argv)
-{
-    struct diff_lines left;
-    struct diff_lines right;
-    const char *left_name;
-    const char *right_name;
-    int brief;
-    int i;
-    int result;
+int cmd_diff(int argc, char **argv) {
+    static const struct option options[] = {
+        {"brief", no_argument, NULL, 'q'},
+        {"report-identical-files", no_argument, NULL, 's'},
+        {"ignore-case", no_argument, NULL, 'i'},
+        {"ignore-all-space", no_argument, NULL, 'w'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    struct diff_lines left = {0}, right = {0};
+    const char *a, *b;
+    int opt, brief, report, rc;
 
-    memset(&left, 0, sizeof(left));
-    memset(&right, 0, sizeof(right));
-    left_name = NULL;
-    right_name = NULL;
-    brief = 0;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: diff [-q] FILE1 FILE2");
-            puts("Compare two text files line by line.");
-            puts("  -q, --brief  report only whether files differ");
+    brief = report = 0;
+    while ((opt = getopt_long(argc, argv, "qsiwh", options, NULL)) != -1) {
+        if (opt == 'q') brief = 1;
+        else if (opt == 's') report = 1;
+        else if (opt == 'i') ignore_case = 1;
+        else if (opt == 'w') ignore_space = 1;
+        else if (opt == 'h') {
+            puts("Usage: diff [OPTIONS] FILE1 FILE2\n"
+                 "Compare two files line by line. Use - for standard input.\n"
+                 "\n"
+                 "  -q, --brief                   Report only whether the files differ\n"
+                 "  -s, --report-identical-files  Report when the files are identical\n"
+                 "  -i, --ignore-case             Ignore case\n"
+                 "  -w, --ignore-all-space        Ignore whitespace\n"
+                 "  -h, --help                    Show this help\n"
+                 "\n"
+                 "Exit status: 0 if equal, 1 if different, 2 on error.");
             return 0;
-        }
-        if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--brief") == 0) {
-            brief = 1;
-        } else if (argv[i][0] == '-' && strcmp(argv[i], "-") != 0) {
-            fprintf(stderr, "diff: unknown option '%s'\n", argv[i]);
-            return 2;
-        } else if (!left_name) {
-            left_name = argv[i];
-        } else if (!right_name) {
-            right_name = argv[i];
-        } else {
-            fprintf(stderr, "diff: extra operand '%s'\n", argv[i]);
-            return 2;
-        }
+        } else return 2;
     }
-
-    if (!left_name || !right_name ||
-        (strcmp(left_name, "-") == 0 && strcmp(right_name, "-") == 0)) {
-        fprintf(stderr, "diff: two file operands are required\n");
+    if (argc - optind != 2) {
+        fprintf(stderr, "diff: two operands required\n"
+                        "Usage: diff [OPTIONS] FILE1 FILE2\n"
+                        "Try 'diff --help' for more information.\n");
         return 2;
     }
-
-    result = diff_read_lines(left_name, &left);
-    if (result < 0) {
-        if (result == -2) fprintf(stderr, "diff: '%s' exceeds %d lines\n", left_name, DIFF_MAX_LINES);
-        else fprintf(stderr, "diff: cannot read '%s'\n", left_name);
-        diff_free_lines(&left);
-        return 2;
-    }
-    result = diff_read_lines(right_name, &right);
-    if (result < 0) {
-        if (result == -2) fprintf(stderr, "diff: '%s' exceeds %d lines\n", right_name, DIFF_MAX_LINES);
-        else fprintf(stderr, "diff: cannot read '%s'\n", right_name);
-        diff_free_lines(&left);
-        diff_free_lines(&right);
-        return 2;
-    }
-
-    result = diff_compare(left_name, right_name, &left, &right, brief);
+    a = argv[optind];
+    b = argv[optind + 1];
+    rc = 2;
+    if (!strcmp(a, "-") && !strcmp(b, "-")) rc = 0;
+    else if (brief && !ignore_case && !ignore_space) rc = diff_brief(a, b);
+    else if (diff_read_lines(a, &left)) fprintf(stderr, "diff: cannot read '%s'\n", a);
+    else if (diff_read_lines(b, &right)) fprintf(stderr, "diff: cannot read '%s'\n", b);
+    else rc = diff_compare(&left, &right, brief);
+    if (brief && rc == 1) printf("Files %s and %s differ\n", a, b);
+    if (report && !rc) printf("Files %s and %s are identical\n", a, b);
     diff_free_lines(&left);
     diff_free_lines(&right);
-    return result;
+    return fflush(stdout) || ferror(stdout) ? 2 : rc;
 }

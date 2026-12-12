@@ -4,22 +4,20 @@
 #include "about.h"
 
 static void cu_print_help(void) {
-    puts("Lebirun " LEBUTILS_BANNER);
-    puts("");
-    puts("Commands:");
+    puts("Lebirun " LEBUTILS_BANNER "\n"
+         "Usage: lebu COMMAND [ARG]...\n\n"
+         "  -h, --help     List available commands\n"
+         "  -V, --version  Print the lebutils version\n\n"
+         "Commands");
     cu_print_commands();
-    puts("");
-    puts("Lebu Options:");
-    puts("  -h, --help       show this help");
-    puts("");
-    puts("Usage: lebu <command> [args...]");
-    puts("Run <command> --help for command-specific help.");
+    puts("\nRun 'lebu COMMAND --help' for details, for example 'lebu ls --help'.");
 }
 
 int cu_main(int argc, char **argv) {
     const char *applet;
 
-    applet = cu_basename((argc > 0 && argv) ? argv[0] : "");
+    if (argc < 1 || !argv) return 1;
+    applet = cu_basename(argv[0]);
 
     if (!applet || !*applet) return 1;
 

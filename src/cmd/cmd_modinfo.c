@@ -1,220 +1,140 @@
+#include <elf.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "cu.h"
 
-#define LKE_DIR      "/lib/lke"
-#define MODINFO_BUFSZ 65536
+static const char *field;
+static int zero;
 
-#define ELFMAG0 0x7f
-#define ELFMAG1 'E'
-#define ELFMAG2 'L'
-#define ELFMAG3 'F'
-#define ET_REL  1
-#define SHT_PROGBITS 1
-#define SHT_STRTAB   3
-
-typedef unsigned char  u8;
-typedef unsigned short u16;
-typedef unsigned int   u32;
-typedef unsigned long long u64;
-
-typedef struct {
-    u8  e_ident[16];
-    u16 e_type;
-    u16 e_machine;
-    u32 e_version;
-    u64 e_entry;
-    u64 e_phoff;
-    u64 e_shoff;
-    u32 e_flags;
-    u16 e_ehsize;
-    u16 e_phentsize;
-    u16 e_phnum;
-    u16 e_shentsize;
-    u16 e_shnum;
-    u16 e_shstrndx;
-} Elf64_Ehdr_mi;
-
-typedef struct {
-    u32 sh_name;
-    u32 sh_type;
-    u64 sh_flags;
-    u64 sh_addr;
-    u64 sh_offset;
-    u64 sh_size;
-    u32 sh_link;
-    u32 sh_info;
-    u64 sh_addralign;
-    u64 sh_entsize;
-} Elf64_Shdr_mi;
-
-static int modinfo_read_file(const char *path, u8 **out_data, u64 *out_size) {
-    int fd;
-    int rd;
-    u8 *data;
-    u64 cap;
-    u64 len;
-
-    fd = vfs_open(path, 0);
-    if (fd < 0) return -1;
-
-    cap = MODINFO_BUFSZ;
-    data = (u8 *)malloc(cap);
-    if (!data) { vfs_close_fd(fd); return -2; }
-
-    len = 0;
-    while (1) {
-        if (len + 4096 > cap) {
-            u8 *tmp;
-            cap *= 2;
-            tmp = (u8 *)realloc(data, cap);
-            if (!tmp) { free(data); vfs_close_fd(fd); return -2; }
-            data = tmp;
-        }
-        rd = vfs_read_fd(fd, (char *)(data + len), 4096);
-        if (rd <= 0) break;
-        len += (u64)rd;
-    }
-    vfs_close_fd(fd);
-
-    *out_data = data;
-    *out_size = len;
-    return 0;
+static void display(const char *key, const char *value) {
+    if (field && strcmp(field, key)) return;
+    if (!field) printf("%s:%*s", key, strlen(key) < 11 ? 11 - (int)strlen(key) : 1, "");
+    printf("%s%c", value, zero ? 0 : '\n');
 }
 
-static void modinfo_print_field(const char *tag, const char *key, const u8 *sec, u64 sec_size) {
-    u64 pos;
-    u64 slen;
-    const char *entry;
-    u64 klen;
-
-    klen = strlen(key);
-    pos = 0;
-    while (pos < sec_size) {
-        entry = (const char *)(sec + pos);
-        slen = strlen(entry);
-        if (slen == 0) { pos++; continue; }
-        if (strncmp(entry, key, klen) == 0 && entry[klen] == '=') {
-            printf("%-12s%s\n", tag, entry + klen + 1);
-        }
-        pos += slen + 1;
-    }
+static int read_section(FILE *file, const Elf64_Ehdr *header, size_t index, Elf64_Shdr *section) {
+    if (fseeko(file, header->e_shoff + index * sizeof(*section), SEEK_SET)) return 1;
+    return fread(section, sizeof(*section), 1, file) != 1;
 }
 
-static int modinfo_run(const char *path) {
-    u8 *data;
-    u64 data_size;
-    const Elf64_Ehdr_mi *ehdr;
-    const Elf64_Shdr_mi *shdr;
-    const Elf64_Shdr_mi *shstrtab_sh;
-    const char *shstrtab;
-    u64 i;
-    const Elf64_Shdr_mi *sh;
-    const char *sec_name;
-    const u8 *info_sec;
-    u64 info_sec_size;
+static int inspect(const char *path) {
+    FILE *file;
+    struct stat st;
+    Elf64_Ehdr header;
+    Elf64_Shdr names, section;
+    char name[sizeof(".lke_info")], *data, *entry, *end, *sep;
+    size_t i, length;
+    int result;
 
-    if (modinfo_read_file(path, &data, &data_size) != 0) {
-        fprintf(stderr, "modinfo: cannot read '%s'\n", path);
+    file = fopen(path, "r");
+    if (!file) {
+        perror(path);
         return 1;
     }
+    result = 1;
+    data = NULL;
+    if (fstat(fileno(file), &st) || st.st_size < 0 ||
+        fread(&header, sizeof(header), 1, file) != 1) goto done;
+    length = st.st_size;
+    if (memcmp(header.e_ident, ELFMAG, SELFMAG) || header.e_ident[EI_CLASS] != ELFCLASS64 ||
+        header.e_type != ET_REL || header.e_shentsize != sizeof(section) ||
+        header.e_shstrndx >= header.e_shnum || header.e_shoff > length ||
+        header.e_shnum > (length - header.e_shoff) / sizeof(section)) goto done;
+    if (read_section(file, &header, header.e_shstrndx, &names) ||
+        names.sh_offset > length || names.sh_size > length - names.sh_offset) goto done;
 
-    if (data_size < sizeof(Elf64_Ehdr_mi)) {
-        fprintf(stderr, "modinfo: '%s' is not a valid module\n", path);
-        free(data);
-        return 1;
-    }
-
-    ehdr = (const Elf64_Ehdr_mi *)data;
-    if (ehdr->e_ident[0] != ELFMAG0 || ehdr->e_ident[1] != ELFMAG1 ||
-        ehdr->e_ident[2] != ELFMAG2 || ehdr->e_ident[3] != ELFMAG3 ||
-        ehdr->e_type != ET_REL) {
-        fprintf(stderr, "modinfo: '%s' is not a relocatable ELF module\n", path);
-        free(data);
-        return 1;
-    }
-
-    if (ehdr->e_shoff + (u64)ehdr->e_shnum * sizeof(Elf64_Shdr_mi) > data_size) {
-        fprintf(stderr, "modinfo: '%s' is truncated\n", path);
-        free(data);
-        return 1;
-    }
-
-    shdr = (const Elf64_Shdr_mi *)(data + ehdr->e_shoff);
-    shstrtab_sh = &shdr[ehdr->e_shstrndx];
-    shstrtab = (const char *)(data + shstrtab_sh->sh_offset);
-
-    info_sec = NULL;
-    info_sec_size = 0;
-    for (i = 0; i < ehdr->e_shnum; i++) {
-        sh = &shdr[i];
-        sec_name = shstrtab + sh->sh_name;
-        if (sh->sh_type == SHT_PROGBITS && strcmp(sec_name, ".lke_info") == 0) {
-            info_sec = data + sh->sh_offset;
-            info_sec_size = sh->sh_size;
+    display("filename", path);
+    if (!field || strcmp(field, "filename")) {
+        for (i = 0; i < header.e_shnum; i++) {
+            if (read_section(file, &header, i, &section)) goto done;
+            if (section.sh_type != SHT_PROGBITS || section.sh_name > names.sh_size ||
+                names.sh_size - section.sh_name < sizeof(name)) continue;
+            if (fseeko(file, names.sh_offset + section.sh_name, SEEK_SET) ||
+                fread(name, 1, sizeof(name), file) != sizeof(name)) goto done;
+            if (memcmp(name, ".lke_info", sizeof(name))) continue;
+            if (section.sh_offset > length || section.sh_size > length - section.sh_offset) goto done;
+            data = malloc(section.sh_size + 1);
+            if (!data || fseeko(file, section.sh_offset, SEEK_SET) ||
+                fread(data, 1, section.sh_size, file) != section.sh_size) goto done;
+            end = data + section.sh_size;
+            *end = '\0';
+            for (entry = data; entry < end; entry += strlen(entry) + 1) {
+                sep = strchr(entry, '=');
+                if (!sep) continue;
+                *sep = '\0';
+                display(entry, sep + 1);
+                *sep = '=';
+            }
             break;
         }
+        if (!data && !field) puts("(no module metadata found)");
     }
-
-    printf("filename:   %s\n", path);
-
-    if (!info_sec || info_sec_size == 0) {
-        printf("(no module metadata found)\n");
-        free(data);
-        return 0;
-    }
-
-    modinfo_print_field("name:",        "name",        info_sec, info_sec_size);
-    modinfo_print_field("description:", "description", info_sec, info_sec_size);
-    modinfo_print_field("license:",     "license",     info_sec, info_sec_size);
-    modinfo_print_field("author:",      "author",      info_sec, info_sec_size);
-    modinfo_print_field("version:",     "version",     info_sec, info_sec_size);
-
+    result = 0;
+done:
+    if (result) fprintf(stderr, "modinfo: cannot read module '%s'\n", path);
     free(data);
-    return 0;
-}
-
-static void modinfo_try_dir(const char *name) {
-    char path[256];
-    int n;
-
-    n = (int)strlen(LKE_DIR) + 1 + (int)strlen(name) + 4 + 1;
-    if (n > (int)sizeof(path)) {
-        fprintf(stderr, "modinfo: name too long\n");
-        return;
-    }
-
-    snprintf(path, sizeof(path), "%s/%s.lke", LKE_DIR, name);
-    modinfo_run(path);
+    fclose(file);
+    return result;
 }
 
 int cmd_modinfo(int argc, char **argv) {
-    char path[256];
-    int i;
-    int is_path;
+    static const struct option options[] = {
+        {"field", required_argument, NULL, 'F'},
+        {"filename", no_argument, NULL, 'n'},
+        {"null", no_argument, NULL, '0'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    int opt, rc;
+    char *path;
+    const char *arg;
 
-    if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
-        puts("Usage: modinfo <module_name|path> [...]");
-        puts("Show metadata embedded in a Lebirun Kernel Extension module.");
-        puts("If given a plain name (no '/'), looks in " LKE_DIR ".");
-        return argc < 2 ? 1 : 0;
+    while ((opt = getopt_long(argc, argv, "F:n0h", options, NULL)) != -1) {
+        if (opt == 'F') field = optarg;
+        else if (opt == 'n') field = "filename";
+        else if (opt == '0') zero = 1;
+        else if (opt == 'h') {
+            puts("Usage: modinfo [OPTIONS] MODULE...\n"
+                 "Show metadata for a module. A bare name looks up /lib/lke/NAME.lke.\n"
+                 "Use a path or a filename ending in .lke to read a file directly.\n"
+                 "\n"
+                 "  -F, --field FIELD  Print only the named field\n"
+                 "  -n, --filename     Print only the module filename\n"
+                 "  -0, --null         End each value with a NUL byte\n"
+                 "  -h, --help         Show this help\n"
+                 "\n"
+                 "Run without -F to see the available fields. Use the exact name before\n"
+                 "the colon with -F. A missing field produces no output.\n"
+                 "\n"
+                 "Examples\n"
+                 "  modinfo e1000\n"
+                 "  modinfo -F description e1000");
+            return 0;
+        } else return 1;
     }
-
-    for (i = 1; i < argc; i++) {
-        is_path = 0;
-        if (argv[i][0] == '/' || argv[i][0] == '.') is_path = 1;
-
-        if (is_path) {
-            if (cu_path_abs(argv[i], path, sizeof(path)) != 0) {
-                fprintf(stderr, "modinfo: path too long: %s\n", argv[i]);
+    if (optind == argc) {
+        fprintf(stderr, "modinfo: missing module\n"
+                        "Usage: modinfo [OPTIONS] MODULE...\n"
+                        "Try 'modinfo --help' for more information.\n");
+        return 1;
+    }
+    rc = 0;
+    for (; optind < argc; optind++) {
+        arg = argv[optind];
+        if (strchr(arg, '/') || *arg == '.' || (strlen(arg) >= 4 && !strcmp(arg + strlen(arg) - 4, ".lke"))) {
+            path = realpath(arg, NULL);
+            if (!path) {
+                perror(arg);
+                rc = 1;
                 continue;
             }
-            modinfo_run(path);
-        } else {
-            modinfo_try_dir(argv[i]);
-        }
+        } else if (asprintf(&path, "/lib/lke/%s.lke", arg) < 0) return 1;
+        rc |= inspect(path);
+        free(path);
     }
-
-    return 0;
+    return rc;
 }

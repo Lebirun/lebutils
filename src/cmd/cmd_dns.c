@@ -1,113 +1,11 @@
+#include <arpa/inet.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <lebirun.h>
 #include <lebirun/syscall.h>
 #include "cu.h"
-
-static int dns_parse_ip(const char *s, unsigned long *out) {
-    unsigned int v[4];
-    int i;
-    int dots;
-    unsigned int cur;
-
-    v[0] = 0;
-    v[1] = 0;
-    v[2] = 0;
-    v[3] = 0;
-    dots = 0;
-    cur = 0;
-    i = 0;
-    if (!s || !*s) return -1;
-    while (s[i]) {
-        if (s[i] >= '0' && s[i] <= '9') {
-            cur = cur * 10 + (unsigned int)(s[i] - '0');
-            if (cur > 255) return -1;
-        } else if (s[i] == '.') {
-            if (dots >= 3) return -1;
-            v[dots++] = cur;
-            cur = 0;
-        } else {
-            return -1;
-        }
-        i++;
-    }
-    if (dots != 3) return -1;
-    v[3] = cur;
-    *out = ((unsigned long)v[0] << 24) | ((unsigned long)v[1] << 16) |
-           ((unsigned long)v[2] << 8) | (unsigned long)v[3];
-    return 0;
-}
-
-static int dns_hex_val(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static int dns_parse_ip6(const char *s, unsigned char *out) {
-    unsigned int groups[8];
-    int ngroups;
-    int gap;
-    int i;
-    int v;
-    int digits;
-    int g;
-    int h;
-
-    for (i = 0; i < 8; i++) groups[i] = 0;
-    ngroups = 0;
-    gap = -1;
-    i = 0;
-    if (!s || !*s) return -1;
-    if (s[0] == ':') {
-        if (s[1] != ':') return -1;
-        gap = 0;
-        i = 2;
-        if (!s[2]) {
-            for (g = 0; g < 16; g++) out[g] = 0;
-            return 0;
-        }
-    }
-    while (1) {
-        v = 0;
-        digits = 0;
-        while ((h = dns_hex_val(s[i])) >= 0) {
-            v = v * 16 + (unsigned int)h;
-            digits++;
-            if (digits > 4) return -1;
-            i++;
-        }
-        if (digits == 0) return -1;
-        if (ngroups >= 8) return -1;
-        groups[ngroups++] = (unsigned int)v;
-        if (!s[i]) break;
-        if (s[i] != ':') return -1;
-        if (s[i + 1] == ':') {
-            if (gap >= 0) return -1;
-            gap = ngroups;
-            i += 2;
-            if (!s[i]) break;
-        } else {
-            i++;
-            if (!s[i]) return -1;
-        }
-    }
-    if (gap < 0) {
-        if (ngroups != 8) return -1;
-    } else {
-        for (g = ngroups - 1; g >= gap; g--)
-            groups[g + (8 - ngroups)] = groups[g];
-        for (g = gap; g < gap + (8 - ngroups); g++)
-            groups[g] = 0;
-    }
-    for (g = 0; g < 8; g++) {
-        out[g * 2] = (unsigned char)(groups[g] >> 8);
-        out[g * 2 + 1] = (unsigned char)(groups[g] & 0xff);
-    }
-    return 0;
-}
 
 static void dns_print_ip(unsigned long long ip) {
     printf("%u.%u.%u.%u",
@@ -126,7 +24,7 @@ static void dns_print_ip6(unsigned char *ip) {
     }
 }
 
-static int dns_show(void) {
+static int dns_show(int family, int plain) {
     unsigned int servers[16];
     unsigned char servers6[8][16];
     int count;
@@ -135,11 +33,11 @@ static int dns_show(void) {
 
     count = 0;
     count6 = 0;
-    if ((int)leb_syscall3(LEB_SYSCALL_NET_DNS_GET, (long)servers, (long)&count, 16) < 0) {
+    if (family != 6 && (int)leb_syscall3(LEB_SYSCALL_NET_DNS_GET, (long)servers, (long)&count, 16) < 0) {
         fprintf(stderr, "dns: cannot get DNS servers\n");
         return 1;
     }
-    if ((int)leb_syscall3(LEB_SYSCALL_NET_DNS6_GET, (long)servers6, (long)&count6, 8) < 0) {
+    if (family != 4 && (int)leb_syscall3(LEB_SYSCALL_NET_DNS6_GET, (long)servers6, (long)&count6, 8) < 0) {
         fprintf(stderr, "dns: cannot get DNS servers\n");
         return 1;
     }
@@ -148,17 +46,16 @@ static int dns_show(void) {
     if (count6 < 0) count6 = 0;
     if (count6 > 8) count6 = 8;
     if (count == 0 && count6 == 0) {
-        puts("(none)");
+        if (!plain) puts("(none)");
         return 0;
     }
     for (i = 0; i < count; i++) {
-        if (count6 == 0) printf("DNS: ");
-        else printf("DNS (IPv4): ");
+        if (!plain) printf("%s", count6 ? "DNS (IPv4): " : "DNS: ");
         dns_print_ip(servers[i]);
         putchar('\n');
     }
     for (i = 0; i < count6; i++) {
-        printf("DNS (IPv6): ");
+        if (!plain) printf("DNS (IPv6): ");
         dns_print_ip6(servers6[i]);
         putchar('\n');
     }
@@ -168,21 +65,37 @@ static int dns_show(void) {
 int cmd_dns(int argc, char **argv) {
     unsigned int *addrs4;
     unsigned char (*addrs6)[16];
-    unsigned long ip;
+    struct in_addr ip;
+    static const struct option options[] = {
+        {"plain", no_argument, NULL, 'p'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    int family, plain, opt;
     unsigned char ip6[16];
     int n4;
     int n6;
     int i;
     int z;
 
-    if (argc == 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
-        puts("Usage: dns [IP...]");
-        puts("Show or set DNS server addresses (IPv4 and IPv6).");
-        return 0;
+    family = plain = 0;
+    while ((opt = getopt_long(argc, argv, "46ph", options, NULL)) != -1) {
+        if (opt == '4' || opt == '6') family = opt - '0';
+        else if (opt == 'p') plain = 1;
+        else if (opt == 'h') {
+            puts("Usage: dns [-4 | -6] [-p] [ADDRESS]...\n"
+                 "Show DNS servers. Supplying addresses replaces servers for each given family.\n"
+                 "\n"
+                 "  -4           Select IPv4 servers\n"
+                 "  -6           Select IPv6 servers\n"
+                 "  -p, --plain  Print one address per line without labels\n"
+                 "  -h, --help   Show this help\n"
+                 "\n"
+                 "To list IPv4 servers without labels, run dns -4 -p.");
+            return 0;
+        } else return 1;
     }
-
-    if (argc == 1) return dns_show();
-
+    if (optind == argc) return dns_show(family, plain);
     addrs4 = (unsigned int *)malloc((unsigned int)(argc - 1) * sizeof(*addrs4));
     addrs6 = malloc((unsigned int)(argc - 1) * sizeof(*addrs6));
     if (!addrs4 || !addrs6) {
@@ -193,10 +106,10 @@ int cmd_dns(int argc, char **argv) {
     }
     n4 = 0;
     n6 = 0;
-    for (i = 1; i < argc; i++) {
-        if (dns_parse_ip(argv[i], &ip) == 0 && ip != 0) {
-            addrs4[n4++] = (unsigned int)ip;
-        } else if (dns_parse_ip6(argv[i], ip6) == 0) {
+    for (i = optind; i < argc; i++) {
+        if (family != 6 && inet_pton(AF_INET, argv[i], &ip) == 1 && ip.s_addr) {
+            addrs4[n4++] = ntohl(ip.s_addr);
+        } else if (family != 4 && inet_pton(AF_INET6, argv[i], ip6) == 1) {
             for (z = 0; z < 16 && !ip6[z]; z++) ;
             if (z == 16) {
                 fprintf(stderr, "dns: invalid IP address '%s'\n", argv[i]);

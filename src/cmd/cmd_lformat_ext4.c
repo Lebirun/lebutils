@@ -1,3 +1,4 @@
+#include "format_options.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -283,7 +284,7 @@ int cmd_lformat_ext4(int argc, char **argv) {
     const char *label;
     uint64_t dev_size;
     uint64_t dev_type;
-    uint32_t total_sectors;
+    uint64_t total_sectors;
     uint32_t total_blocks;
     uint32_t blocks_per_group;
     uint32_t inodes_per_group;
@@ -305,7 +306,7 @@ int cmd_lformat_ext4(int argc, char **argv) {
     uint32_t meta_blocks;
     uint32_t bit;
     uint32_t byte_idx;
-    int i;
+    int dry, status;
     int ret;
     uint8_t *block_buf;
     uint8_t *verify_buf;
@@ -334,20 +335,8 @@ int cmd_lformat_ext4(int argc, char **argv) {
     zbuf = NULL;
     ret = 1;
     label = "";
-    if (argc < 2) {
-        printf("Usage: lformat.ext4 <device> [-L label]\n");
-        printf("  e.g. lformat.ext4 /dev/sda1\n");
-        printf("       lformat.ext4 /dev/sda1 -L myvolume\n");
-        return 1;
-    }
-
-    devpath = argv[1];
-    for (i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "-L") == 0 && i + 1 < argc) {
-            label = argv[i + 1];
-            i++;
-        }
-    }
+    status = format_options(argc, argv, 16, &devpath, &label, &dry);
+    if (status || !devpath) return status;
 
     rfd = vfs_open(devpath, 0);
     if (rfd < 0) {
@@ -361,6 +350,10 @@ int cmd_lformat_ext4(int argc, char **argv) {
     }
     vfs_close_fd(rfd);
 
+    if (dev_size / BLOCK_SIZE > UINT32_MAX) {
+        fprintf(stderr, "lformat.ext4: volume exceeds 32-bit block addressing\n");
+        return 1;
+    }
     total_sectors = dev_size / SECT_SIZE;
     total_blocks = dev_size / BLOCK_SIZE;
 
@@ -375,7 +368,7 @@ int cmd_lformat_ext4(int argc, char **argv) {
     if (inodes_per_group > 1024) inodes_per_group = 1024;
     if (inodes_per_group > (uint32_t)(BLOCK_SIZE * 8)) inodes_per_group = BLOCK_SIZE * 8;
 
-    groups = (total_blocks + blocks_per_group - 1) / blocks_per_group;
+    groups = 1 + (total_blocks - 1) / blocks_per_group;
     if (groups == 0) groups = 1;
 
     gdt_blocks = (groups * 32 + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -404,10 +397,15 @@ int cmd_lformat_ext4(int argc, char **argv) {
     free_inodes = total_inodes - (EXT4_GOOD_OLD_FIRST - 1);
     free_blocks = 0;
 
-    printf("Creating ext4 filesystem on %s\n", devpath);
-    printf("  %u blocks (%u sectors), %u block group(s)\n", total_blocks, total_sectors, groups);
+    if (!dry) printf("Creating ext4 filesystem on %s\n", devpath);
+    printf("  %u blocks (%llu sectors), %u block group(s)\n", total_blocks, (unsigned long long)total_sectors, groups);
     printf("  %u inodes, inode size %u, block size %u\n", total_inodes, INODE_SIZE, BLOCK_SIZE);
 
+    if (dry) {
+        printf("ext4 on %s, %llu bytes, label '%s', %llu blocks (dry run)\n",
+               devpath, (unsigned long long)dev_size, label, (unsigned long long)total_blocks);
+        return 0;
+    }
     fd = vfs_open(devpath, 2);
     if (fd < 0) {
         printf("lformat.ext4: cannot open %s for writing\n", devpath);

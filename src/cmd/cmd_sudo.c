@@ -91,16 +91,21 @@ int cmd_sudo(int argc, char **argv)
 {
     struct passwd *user;
     uid_t invoking_uid;
-    int command_index;
+    int command_index, noninteractive;
 
     command_index = 1;
+    noninteractive = 0;
     if (argc > 1 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
-        puts("Usage: sudo COMMAND [ARG]...");
-        puts("Execute a command as root.");
-        puts("Members of the sudo group may authenticate with their password.");
+        puts("Usage: sudo [-n] [--] COMMAND [ARG]...\n"
+             "       sudo -l\n"
+             "Run a command as root. Members of the sudo group can use their own password.\n"
+             "\n"
+             "  -n, --non-interactive  Never prompt for a password\n"
+             "  -l, --list             Check permission to run commands\n"
+             "  -h, --help             Show this help");
         return 0;
     }
-    if (argc > 1 && strcmp(argv[1], "-l") == 0) {
+    if (argc == 2 && (!strcmp(argv[1], "-l") || !strcmp(argv[1], "--list"))) {
         invoking_uid = getuid();
         user = getpwuid(invoking_uid);
         if (user && sudo_user_allowed(user)) {
@@ -110,8 +115,19 @@ int cmd_sudo(int argc, char **argv)
         puts("User may not run commands as root.");
         return 1;
     }
+    if (argc > 1 && (!strcmp(argv[1], "-n") || !strcmp(argv[1], "--non-interactive"))) {
+        noninteractive = 1;
+        command_index++;
+    }
+    if (argc > command_index && !strcmp(argv[command_index], "--")) command_index++;
+    else if (argc > command_index && argv[command_index][0] == '-') {
+        fprintf(stderr, "sudo: invalid option '%s'\n", argv[command_index]);
+        return 1;
+    }
     if (argc <= command_index) {
-        fprintf(stderr, "sudo: a command is required\n");
+        fprintf(stderr, "sudo: a command is required\n"
+                        "Usage: sudo [-n] [--] COMMAND [ARG]...\n"
+                        "Try 'sudo --help' for more information.\n");
         return 1;
     }
     if (geteuid() != 0) {
@@ -127,6 +143,10 @@ int cmd_sudo(int argc, char **argv)
     }
     if (!sudo_user_allowed(user)) {
         fprintf(stderr, "sudo: %s is not in the sudo group\n", user->pw_name);
+        return 1;
+    }
+    if (noninteractive && invoking_uid != 0) {
+        fprintf(stderr, "sudo: authentication required\n");
         return 1;
     }
     if (invoking_uid != 0 && sudo_authenticate(user) < 0) {

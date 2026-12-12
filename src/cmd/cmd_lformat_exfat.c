@@ -1,3 +1,4 @@
+#include "format_options.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,14 +80,10 @@ int cmd_lformat_exfat(int argc, char **argv) {
     uint8_t shift;
     int fd;
     int i;
+    int dry, status;
 
-    if (argc < 2) {
-        printf("Usage: lformat.exfat <device> [-L label]\n");
-        return 1;
-    }
-    devpath = argv[1];
-    for (i = 2; i < argc; i++)
-        if (strcmp(argv[i], "-L") == 0 && i + 1 < argc) label = argv[++i];
+    status = format_options(argc, argv, 11, &devpath, &label, &dry);
+    if (status || !devpath) return status;
 
     fd = vfs_open(devpath, 0);
     if (fd < 0) {
@@ -115,6 +112,11 @@ int cmd_lformat_exfat(int argc, char **argv) {
     }
     root_off = (heap + ((bm_cl + 1) << shift)) * SECT_SIZE;
 
+    if (dry) {
+        printf("exfat on %s, %llu bytes, label '%s', %llu clusters (dry run)\n",
+               devpath, (unsigned long long)dev_size, label, (unsigned long long)count);
+        return 0;
+    }
     fd = vfs_open(devpath, 2);
     if (fd < 0) {
         printf("lformat.exfat: cannot open %s for writing\n", devpath);

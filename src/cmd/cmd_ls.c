@@ -1,3 +1,7 @@
+#include <fcntl.h>
+#include <getopt.h>
+#include <dirent.h>
+#include <sys/ioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,31 +13,30 @@
 #include <errno.h>
 #include "cu.h"
 
-#define O_RDONLY 0
-#define O_DIRECTORY 0200000
 
 typedef struct {
-    char name[256];
-    struct stat st;
-    int has_stat;
+    char *name;
+    struct stat *st;
 } ls_entry_t;
+
+static int all, format, human, numeric, inode, classify, reverse, order, dirs, recursive;
+static int printed;
 
 static void ls_human(char *buf, unsigned long long size) {
     const char *units = "KMGTPE";
     double v = (double)size;
-    int u = -1;
+    int u = 0;
     if (size < 1024) {
         sprintf(buf, "%llu", size);
         return;
     }
+    v /= 1024;
     while (v >= 1024 && u < 5) {
         v /= 1024;
         u++;
     }
     if (v >= 100)
         sprintf(buf, "%.0f%c", v, units[u]);
-    else if (v >= 10)
-        sprintf(buf, "%.1f%c", v, units[u]);
     else
         sprintf(buf, "%.1f%c", v, units[u]);
 }
@@ -85,202 +88,250 @@ static const char *ls_group(gid_t gid, char *buf, size_t bufsz) {
     return buf;
 }
 
-static int ls_add(ls_entry_t **list, size_t *count, size_t *cap,
-                  const char *dir, const char *name) {
-    ls_entry_t *grown;
-    ls_entry_t *e;
-    char full[512];
-    if (*count >= *cap) {
-        size_t ncap = *cap ? *cap * 2 : 64;
-        grown = (ls_entry_t *)realloc(*list, ncap * sizeof(ls_entry_t));
-        if (!grown) return -1;
-        *list = grown;
-        *cap = ncap;
-    }
-    e = &(*list)[*count];
-    strncpy(e->name, name, sizeof(e->name) - 1);
-    e->name[sizeof(e->name) - 1] = '\0';
-    e->has_stat = 0;
-    if (dir && name[0] != '/' && snprintf(full, sizeof(full), "%s/%s", dir, name) > 0) {
-        if (lstat(full, &e->st) == 0) e->has_stat = 1;
-    } else if (stat(name, &e->st) == 0) {
-        e->has_stat = 1;
-    }
-    (*count)++;
-    return 0;
+static int compare(const void *left, const void *right) {
+    const ls_entry_t *a, *b;
+    int r;
+
+    a = left;
+    b = right;
+    r = 0;
+    if (order == 'S') r = (b->st->st_size > a->st->st_size) - (b->st->st_size < a->st->st_size);
+    if (order == 't') r = (b->st->st_mtime > a->st->st_mtime) - (b->st->st_mtime < a->st->st_mtime);
+    if (!r) r = strcmp(a->name, b->name);
+    return reverse ? -r : r;
 }
 
-static void ls_sort(ls_entry_t *list, size_t count) {
-    size_t i, j;
-    ls_entry_t tmp;
-    for (i = 1; i < count; i++) {
-        tmp = list[i];
-        j = i;
-        while (j > 0 && strcmp(list[j - 1].name, tmp.name) > 0) {
-            list[j] = list[j - 1];
-            j--;
-        }
-        list[j] = tmp;
+static void show(const char *dir, const char *name, const struct stat *st) {
+    char perms[11], size[32], date[32], user[32], group[32];
+    char *path, *link;
+
+    if (inode) printf("%lu ", (unsigned long)st->st_ino);
+    if (format == 'l') {
+        ls_perms(perms, st->st_mode);
+        ls_time(date, sizeof(date), st->st_mtime, time(NULL));
+        if (human) ls_human(size, st->st_size);
+        else snprintf(size, sizeof(size), "%lld", (long long)st->st_size);
+        printf("%s %3lu ", perms, (unsigned long)st->st_nlink);
+        if (numeric) printf("%u %u ", st->st_uid, st->st_gid);
+        else printf("%s %s ", ls_owner(st->st_uid, user, sizeof(user)),
+                    ls_group(st->st_gid, group, sizeof(group)));
+        printf("%8s %s ", size, date);
     }
+    fputs(name, stdout);
+    if (classify) {
+        if (S_ISDIR(st->st_mode)) putchar('/');
+        else if (classify == 'F') {
+            if (S_ISLNK(st->st_mode)) putchar('@');
+            else if (S_ISFIFO(st->st_mode)) putchar('|');
+            else if (S_ISSOCK(st->st_mode)) putchar('=');
+            else if (S_ISREG(st->st_mode) && (st->st_mode & 0111)) putchar('*');
+        }
+    }
+    if (format == 'l' && S_ISLNK(st->st_mode)) {
+        path = dir ? cu_join(dir, name) : strdup(name);
+        link = path ? cu_readlink(path) : NULL;
+        if (link) printf(" -> %s", link);
+        free(link);
+        free(path);
+    }
+}
+
+static int list_dir(const char *path, int header) {
+    DIR *dir;
+    struct dirent *entry;
+    ls_entry_t *list, *grown;
+    struct stat *st;
+    struct winsize window;
+    size_t count, cap, width, cols, len, i, pending;
+    unsigned long long total;
+    int need, rc, dots, fd;
+    char *child, size[32];
+    const char *name;
+
+    dir = opendir(path);
+    if (!dir) {
+        perror(path);
+        return 1;
+    }
+    fd = dirfd(dir);
+    if (fd < 0) {
+        perror(path);
+        closedir(dir);
+        return 1;
+    }
+    if (header) printf("%s%s:\n", printed ? "\n" : "", path);
+    printed = 1;
+    list = NULL;
+    count = cap = total = rc = 0;
+    width = 1;
+    need = format == 'l' || classify || inode || recursive || order == 'S' || order == 't';
+    dots = all == 'a' ? 2 : 0;
+    for (;;) {
+        if (dots) name = --dots ? "." : "..";
+        else {
+            errno = 0;
+            entry = readdir(dir);
+            if (!entry) {
+                if (errno) {
+                    perror(path);
+                    rc = 1;
+                }
+                break;
+            }
+            name = entry->d_name;
+            if ((!all && *name == '.') || !strcmp(name, ".") || !strcmp(name, "..")) continue;
+        }
+        if (count == cap) {
+            if (cap > SIZE_MAX / 2 / sizeof(*list)) goto nomem;
+            cap = cap ? cap * 2 : 16;
+            grown = realloc(list, cap * sizeof(*list));
+            if (!grown) goto nomem;
+            list = grown;
+        }
+        st = NULL;
+        if (need) {
+            st = malloc(sizeof(*st));
+            if (!st) goto nomem;
+            if (fstatat(fd, name, st, AT_SYMLINK_NOFOLLOW)) {
+                perror(name);
+                free(st);
+                rc = 1;
+                continue;
+            }
+            total += st->st_blocks;
+        }
+        list[count].name = strdup(name);
+        if (!list[count].name) {
+            free(st);
+            goto nomem;
+        }
+        list[count++].st = st;
+        len = strlen(name) + 2;
+        if (len > width) width = len;
+    }
+    closedir(dir);
+    if (count && order != 'U') qsort(list, count, sizeof(*list), compare);
+    if (format == 'l') {
+        if (human) {
+            ls_human(size, total * 512);
+            printf("total %s\n", size);
+        } else printf("total %llu\n", (total + 1) / 2);
+    }
+    cols = 1;
+    if (format == 'C' && !classify && !inode) {
+        if (ioctl(1, TIOCGWINSZ, &window) || !window.ws_col) window.ws_col = 80;
+        cols = window.ws_col / width;
+        if (!cols) cols = 1;
+    }
+    pending = 0;
+    for (i = 0; i < count; i++) {
+        name = list[i].name;
+        st = list[i].st;
+        show(path, name, st);
+        if ((i + 1) % cols == 0 || i + 1 == count) putchar('\n');
+        else printf("%*s", (int)(width - strlen(name)), "");
+        if (recursive && st && S_ISDIR(st->st_mode) && strcmp(name, ".") && strcmp(name, "..")) {
+            list[pending].name = list[i].name;
+            list[pending++].st = NULL;
+        } else free(list[i].name);
+        free(st);
+    }
+    count = pending;
+    for (i = 0; i < count; i++) {
+        child = cu_join(path, list[i].name);
+        if (!child) {
+            fprintf(stderr, "ls: out of memory\n");
+            rc = 1;
+            break;
+        }
+        rc |= list_dir(child, 1);
+        free(child);
+    }
+    goto done;
+
+nomem:
+    closedir(dir);
+    fprintf(stderr, "ls: out of memory\n");
+    rc = 1;
+done:
+    for (i = 0; i < count; i++) {
+        free(list[i].name);
+        free(list[i].st);
+    }
+    free(list);
+    return rc;
 }
 
 int cmd_ls(int argc, char **argv) {
-    int show_all, long_format, human, i, r;
-    const char *arg, *p;
-    char path[256];
-    char full[512];
-    int fd;
-    uint64_t size, type;
-    unsigned int entry_type, idx;
-    char name[256];
-    ls_entry_t *list;
-    size_t count, cap, k;
-    size_t maxlen, len, cols, col;
-    char perms[11];
-    char sizebuf[16];
-    char timebuf[16];
-    char ownbuf[32];
-    char grpbuf[32];
-    char linkbuf[256];
-    ssize_t linklen;
-    unsigned long long total;
-    time_t now;
+    static const struct option options[] = {
+        {"all", no_argument, NULL, 'a'},
+        {"almost-all", no_argument, NULL, 'A'},
+        {"directory", no_argument, NULL, 'd'},
+        {"human-readable", no_argument, NULL, 'h'},
+        {"inode", no_argument, NULL, 'i'},
+        {"numeric-uid-gid", no_argument, NULL, 'n'},
+        {"classify", no_argument, NULL, 'F'},
+        {"reverse", no_argument, NULL, 'r'},
+        {"recursive", no_argument, NULL, 'R'},
+        {"help", no_argument, NULL, 256},
+        {0}
+    };
+    struct stat st;
+    int opt, rc, i;
 
-    show_all = 0;
-    long_format = 0;
-    human = 0;
-    arg = 0;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0) {
-            puts("Usage: ls [-alh] [DIRECTORY]");
-            puts("List directory contents.");
-            puts("");
-            puts("  -a   show all entries including hidden");
-            puts("  -l   use long listing format");
-            puts("  -h   human-readable sizes with -l");
-            puts("  --help  display this help and exit");
+    format = isatty(1) ? 'C' : '1';
+    while ((opt = getopt_long(argc, argv, "aAdlh1CniFprRStU", options, NULL)) != -1) {
+        if (opt == 'a' || opt == 'A') all = opt;
+        else if (opt == 'l' || opt == '1' || opt == 'C') format = opt;
+        else if (opt == 'd') dirs = 1;
+        else if (opt == 'h') human = 1;
+        else if (opt == 'n') {
+            numeric = 1;
+            format = 'l';
+        } else if (opt == 'i') inode = 1;
+        else if (opt == 'F' || opt == 'p') classify = opt;
+        else if (opt == 'r') reverse = 1;
+        else if (opt == 'R') recursive = 1;
+        else if (opt == 'S' || opt == 't' || opt == 'U') order = opt;
+        else if (opt == 256) {
+            puts("Usage: ls [OPTIONS] [FILE]...\n"
+                 "List files and directory contents. The default is the current directory.\n"
+                 "\n"
+                 "  -a, --all              Include hidden entries, even . and ..\n"
+                 "  -A, --almost-all       Include hidden entries except . and ..\n"
+                 "  -d, --directory        List directories without showing their contents\n"
+                 "  -R, --recursive        Descend into subdirectories\n"
+                 "  -l                     Show permissions, owner, size and time\n"
+                 "  -h, --human-readable   Show sizes in readable units with -l\n"
+                 "  -n, --numeric-uid-gid  Use numeric user and group IDs\n"
+                 "  -i, --inode            Show inode numbers\n"
+                 "  -1                     Print one entry per line\n"
+                 "  -C                     Arrange entries in columns\n"
+                 "  -F, --classify         Append a file type indicator\n"
+                 "  -p                     Append / to directory names\n"
+                 "  -S                     Sort by size, largest first\n"
+                 "  -t                     Sort by modification time, newest first\n"
+                 "  -U                     Keep directory order\n"
+                 "  -r, --reverse          Reverse the sort order\n"
+                 "  --help                 Show this help\n"
+                 "\n"
+                 "-F marks directories /, links @, executables *, pipes | and sockets =.");
             return 0;
-        }
-        if (argv[i][0] == '-') {
-            for (p = argv[i] + 1; *p; p++) {
-                if (*p == 'a') show_all = 1;
-                else if (*p == 'l') long_format = 1;
-                else if (*p == 'h') human = 1;
-            }
+        } else return 1;
+    }
+    rc = 0;
+    for (i = optind; i < argc; i++) {
+        if (lstat(argv[i], &st)) {
+            perror(argv[i]);
+            rc = 1;
+        } else if (!dirs && S_ISDIR(st.st_mode)) {
+            rc |= list_dir(argv[i], recursive || argc - optind > 1);
         } else {
-            arg = argv[i];
-        }
-    }
-
-    if (arg && *arg) {
-        if (cu_path_abs(arg, path, sizeof(path)) < 0) return 1;
-    } else {
-        if (!getcwd(path, sizeof(path))) return 1;
-    }
-
-    fd = vfs_open(path, O_RDONLY | O_DIRECTORY);
-    if (fd < 0) {
-        fd = vfs_open(path, O_RDONLY);
-    }
-    if (fd < 0) {
-        printf("ls: cannot access '%s'\n", path);
-        return 1;
-    }
-
-    size = 0;
-    type = 0;
-    if (vfs_stat(fd, &size, &type) == 0) {
-        if ((type & 0x07) != 0x02 && (type & 0x08) == 0) {
-            vfs_close_fd(fd);
-            puts(path);
-            return 0;
-        }
-    }
-
-    list = NULL;
-    count = 0;
-    cap = 0;
-    if (show_all) {
-        ls_add(&list, &count, &cap, path, ".");
-        ls_add(&list, &count, &cap, path, "..");
-    }
-    entry_type = 0;
-    for (idx = 0; idx < 100000; idx++) {
-        r = vfs_readdir2(fd, name, sizeof(name), &entry_type, idx, NULL);
-        if (r == -ERANGE) continue;
-        if (r < 0) break;
-        if (!show_all && name[0] == '.') continue;
-        if (ls_add(&list, &count, &cap, path, name) < 0) break;
-    }
-    vfs_close_fd(fd);
-    ls_sort(list, count);
-
-    if (long_format) {
-        total = 0;
-        for (k = 0; k < count; k++) {
-            if (list[k].has_stat) total += (unsigned long long)list[k].st.st_blocks;
-        }
-        if (human) {
-            ls_human(sizebuf, total * 512);
-            printf("total %s\n", sizebuf);
-        } else {
-            printf("total %llu\n", total / 2);
-        }
-        now = time(NULL);
-        for (k = 0; k < count; k++) {
-            if (!list[k].has_stat) {
-                printf("?????????? ? ? ? ? %s\n", list[k].name);
-                continue;
-            }
-            ls_perms(perms, list[k].st.st_mode);
-            ls_time(timebuf, sizeof(timebuf), (time_t)list[k].st.st_mtime, now);
-            if (human)
-                ls_human(sizebuf, (unsigned long long)list[k].st.st_size);
-            else
-                snprintf(sizebuf, sizeof(sizebuf), "%lld", (long long)list[k].st.st_size);
-            printf("%s %3lu %s %s %8s %s %s", perms,
-                   (unsigned long)list[k].st.st_nlink,
-                   ls_owner(list[k].st.st_uid, ownbuf, sizeof(ownbuf)),
-                   ls_group(list[k].st.st_gid, grpbuf, sizeof(grpbuf)),
-                   sizebuf, timebuf, list[k].name);
-            if (S_ISLNK(list[k].st.st_mode)) {
-                if (snprintf(full, sizeof(full), "%s/%s", path, list[k].name) > 0) {
-                    linklen = readlink(full, linkbuf, sizeof(linkbuf) - 1);
-                    if (linklen > 0) {
-                        linkbuf[linklen] = '\0';
-                        printf(" -> %s", linkbuf);
-                    }
-                }
-            }
+            show(NULL, argv[i], &st);
             putchar('\n');
+            printed = 1;
         }
-    } else {
-        maxlen = 0;
-        for (k = 0; k < count; k++) {
-            len = strlen(list[k].name);
-            if (len > maxlen) maxlen = len;
-        }
-        maxlen += 2;
-        cols = maxlen > 0 ? 80 / maxlen : 1;
-        if (cols < 1) cols = 1;
-        col = 0;
-        for (k = 0; k < count; k++) {
-            fputs(list[k].name, stdout);
-            len = strlen(list[k].name);
-            while (len < maxlen) {
-                putchar(' ');
-                len++;
-            }
-            col++;
-            if (col >= cols) {
-                putchar('\n');
-                col = 0;
-            }
-        }
-        if (col > 0) putchar('\n');
     }
-
-    free(list);
-    return 0;
+    if (optind == argc) rc = list_dir(".", recursive);
+    return fflush(stdout) || ferror(stdout) || rc;
 }

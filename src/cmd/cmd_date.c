@@ -1,3 +1,6 @@
+#include <errno.h>
+#include <getopt.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -102,8 +105,10 @@ static int parse_gmt_offset(const char *tz_str, int *hours, int *minutes) {
         return 0;
     }
 
+    if (!isdigit((unsigned char)*p)) return 0;
     h = 0;
     while (*p >= '0' && *p <= '9') {
+        if (h > 14) return 0;
         h = h * 10 + (*p - '0');
         p++;
     }
@@ -111,7 +116,9 @@ static int parse_gmt_offset(const char *tz_str, int *hours, int *minutes) {
     m = 0;
     if (*p == ':') {
         p++;
+        if (!isdigit((unsigned char)*p)) return 0;
         while (*p >= '0' && *p <= '9') {
+            if (m > 59) return 0;
             m = m * 10 + (*p - '0');
             p++;
         }
@@ -161,71 +168,106 @@ static int get_timezone_offset(const char *tz_str, int *hours, int *minutes) {
 }
 
 int cmd_date(int argc, char **argv) {
-    time_t now;
-    struct tm *tm_info;
-    struct tm adjusted_tm;
-    char buffer[128];
-    int i;
-    const char *timezone;
-    int tz_hours, tz_minutes;
-    int offset_seconds;
-    time_t adjusted_time;
-
-    timezone = NULL;
-
-    for (i = 1; i < argc; i++) {
-        if ((strcmp(argv[i], "--timezone") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
-            timezone = argv[i + 1];
-            i++;
-        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: date [OPTION]");
-            puts("Display the current date and time");
-            puts("");
-            puts("  -t, --timezone TZ   set timezone (UTC, GMT, GMT+1, GMT-5, Europe/Berlin, etc.)");
-            puts("  --help              display this help and exit");
-            return 0;
-        }
-    }
+    static const struct option options[] = {
+        {"utc", no_argument, NULL, 'u'},
+        {"timezone", required_argument, NULL, 't'},
+        {"reference", required_argument, NULL, 'r'},
+        {"date", required_argument, NULL, 'd'},
+        {"iso-8601", no_argument, NULL, 'I'},
+        {"rfc-email", no_argument, NULL, 'R'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    const char *zone, *format;
+    char *end, *buf, *local_format, *p;
+    struct stat st;
+    struct tm *tm;
+    time_t now, adjusted;
+    int opt, hours, minutes, offset = 0;
+    size_t size;
 
     now = time(NULL);
-    if (now == (time_t)-1) {
-        fprintf(stderr, "date: cannot get current time\n");
-        return 1;
+    zone = format = NULL;
+    while ((opt = getopt_long(argc, argv, "ut:r:d:IRh", options, NULL)) != -1) {
+        if (opt == 'u') zone = "UTC";
+        else if (opt == 't') zone = optarg;
+        else if (opt == 'I') format = "%Y-%m-%d";
+        else if (opt == 'R') format = "%a, %d %b %Y %H:%M:%S %z";
+        else if (opt == 'r') {
+            if (stat(optarg, &st)) {
+                perror(optarg);
+                return 1;
+            }
+            now = st.st_mtime;
+        } else if (opt == 'd') {
+            errno = 0;
+            if (*optarg != '@') goto invalid;
+            now = strtoll(optarg + 1, &end, 10);
+            if (end == optarg + 1 || *end || errno) goto invalid;
+        } else if (opt == 'h') {
+            puts("Usage: date [OPTIONS] [+FORMAT]\n"
+                 "Print the current date and time or format a supplied time.\n"
+                 "\n"
+                 "  -u, --utc             Display time in UTC\n"
+                 "  -t, --timezone ZONE   Use a zone such as CET or GMT+05:30\n"
+                 "  -r, --reference FILE  Use the modification time of FILE\n"
+                 "  -d, --date @SECONDS   Use seconds since the Unix epoch\n"
+                 "  -I, --iso-8601        Print the date as YYYY-MM-DD\n"
+                 "  -R, --rfc-email       Print an email date with a numeric time zone\n"
+                 "  -h, --help            Show this help\n"
+                 "\n"
+                 "Use +FORMAT in place of -I or -R. Quote formats containing spaces.\n"
+                 "  %Y  Four-digit year     %H  Hour (00-23)     %z  UTC offset\n"
+                 "  %m  Month (01-12)       %M  Minute           %a  Short weekday\n"
+                 "  %d  Day of month        %S  Second           %%  Literal %\n"
+                 "\n"
+                 "Examples\n"
+                 "  date -t GMT+05:30 '+%H:%M %z'\n"
+                 "  date -u -d @0 '+%Y-%m-%d %H:%M:%S'");
+            return 0;
+        } else return 1;
     }
-
-    if (timezone) {
-        if (!get_timezone_offset(timezone, &tz_hours, &tz_minutes)) {
-            fprintf(stderr, "date: invalid timezone '%s'\n", timezone);
-            fprintf(stderr, "Valid timezones include: UTC, GMT, GMT+1, GMT-1, Europe/Berlin,\n");
-            fprintf(stderr, "America/New_York, Asia/Tokyo, Australia/Sydney, and standard zone abbreviations.\n");
-            fprintf(stderr, "Please note that all standard timezone abbreviations may not be available. As an alternative, use \"GMT+<number>\" or \"GMT-<number>\".\n");
+    if (optind < argc) {
+        if (format || argc != optind + 1 || *argv[optind] != '+') goto invalid;
+        format = argv[optind] + 1;
+    }
+    if (zone) {
+        if (!get_timezone_offset(zone, &hours, &minutes)) goto invalid;
+        offset = hours * 3600 + minutes * 60;
+        if (__builtin_add_overflow(now, (time_t)offset, &adjusted)) goto invalid;
+        tm = gmtime(&adjusted);
+        if (tm) tm->tm_gmtoff = offset;
+    } else tm = localtime(&now);
+    if (!tm) goto invalid;
+    if (!format) format = zone ? "%a %b %d %H:%M:%S %z %Y" : "%a %b %d %H:%M:%S %Z %Y";
+    if (strlen(format) > (SIZE_MAX - 1) / 64) return 1;
+    size = strlen(format) * 64 + 1;
+    buf = malloc(size);
+    if (!buf) return 1;
+    local_format = NULL;
+    if (zone && offset && strstr(format, "%Z")) {
+        local_format = strdup(format);
+        if (!local_format) {
+            free(buf);
             return 1;
         }
-
-        offset_seconds = tz_hours * 3600 + tz_minutes * 60;
-        adjusted_time = now + offset_seconds;
-        
-        tm_info = gmtime(&adjusted_time);
-        if (!tm_info) {
-            fprintf(stderr, "date: cannot convert time\n");
-            return 1;
+        for (p = local_format; *p; p++) {
+            if (*p != '%' || !p[1]) continue;
+            if (*++p == 'Z') *p = 'z';
         }
-        
-        adjusted_tm = *tm_info;
-        tm_info = &adjusted_tm;
-    } else {
-        tm_info = localtime(&now);
-        if (!tm_info) {
-            fprintf(stderr, "date: cannot convert time\n");
-            return 1;
-        }
+        format = local_format;
     }
-
-    if (strftime(buffer, sizeof(buffer), "%a %b %d %H:%M:%S %Z %Y", tm_info) == 0) {
-        fprintf(stderr, "date: buffer too small\n");
-        return 1;
+    if (*format && !strftime(buf, size, format, tm)) {
+        free(local_format);
+        free(buf);
+        goto invalid;
     }
-
-    printf("%s\n", buffer);
+    puts(*format ? buf : "");
+    free(local_format);
+    free(buf);
     return 0;
+
+invalid:
+    fprintf(stderr, "date: invalid time, timezone or format\n");
+    return 1;
 }

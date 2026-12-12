@@ -1,4 +1,7 @@
 #include <stdio.h>
+#include <limits.h>
+#include <errno.h>
+#include <strings.h>
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -358,22 +361,14 @@ static int resolve_syscall(const char *s)
     char *end;
     long val;
     size_t i;
-    char lower[64];
-    size_t len;
 
+    errno = 0;
     val = strtol(s, &end, 0);
-    if (end != s && *end == '\0')
-        return (int)val;
-
-    len = strlen(s);
-    if (len >= sizeof(lower))
-        len = sizeof(lower) - 1;
-    for (i = 0; i < len; i++)
-        lower[i] = tolower((unsigned char)s[i]);
-    lower[len] = '\0';
+    if (end != s && !*end)
+        return errno || val < 0 || val > INT_MAX ? -1 : (int)val;
 
     for (i = 0; i < SYSCALL_TABLE_COUNT; i++) {
-        if (strcmp(lower, syscall_table[i].name) == 0)
+        if (strcasecmp(s, syscall_table[i].name) == 0)
             return syscall_table[i].num;
     }
 
@@ -391,9 +386,19 @@ static const char *syscall_name(int num)
     return NULL;
 }
 
-static int parse_arg(const char *s)
+static int parse_arg(const char *s, int *out)
 {
-    return (int)strtol(s, NULL, 0);
+    char *end;
+    long value;
+
+    errno = 0;
+    value = strtol(s, &end, 0);
+    if (errno || end == s || *end || value < INT_MIN || value > UINT_MAX) {
+        fprintf(stderr, "syscall: invalid argument '%s'\n", s);
+        return -1;
+    }
+    *out = (int)value;
+    return 0;
 }
 
 static void hexdump(const unsigned char *buf, int len)
@@ -423,7 +428,7 @@ static void print_list(const char *filter)
     if (filter) {
         len = strlen(filter);
         if (len >= sizeof(lower))
-            len = sizeof(lower) - 1;
+            return;
         for (j = 0; j < len; j++)
             lower[j] = tolower((unsigned char)filter[j]);
         lower[len] = '\0';
@@ -439,24 +444,24 @@ static void print_list(const char *filter)
 
 static void print_usage(void)
 {
-    printf("Usage: syscall [options] <nr|name> [arg1] [arg2] [arg3]\n");
-    printf("\n");
-    printf("Invoke a raw kernel syscall by number or name.\n");
-    printf("Arguments can be decimal, hex (0x...), or octal (0...).\n");
-    printf("\n");
-    printf("Options:\n");
-    printf("  --buf <size>     Allocate buffer as arg1, size as arg2.\n");
-    printf("                   Hexdumps result. Extra args shift to arg3.\n");
-    printf("  --str <string>   Pass string pointer as next arg, strlen as\n");
-    printf("                   the arg after. Can be used multiple times.\n");
-    printf("  --list [filter]  List all known syscalls (optional filter).\n");
-    printf("\n");
-    printf("Examples:\n");
-    printf("  syscall getpid\n");
-    printf("  syscall write 1 --str \"hello\\n\"\n");
-    printf("  syscall --buf 256 getcwd\n");
-    printf("  syscall --list net\n");
-    printf("  syscall 2\n");
+    puts("Usage: syscall NAME|NUMBER [ARG1 [ARG2 [ARG3]]]\n"
+         "       syscall --lookup NAME|NUMBER\n"
+         "       syscall --list [FILTER]\n"
+         "Call a system function by name or number. Numeric arguments accept decimal,\n"
+         "hexadecimal (0x prefix) and octal (leading 0).\n"
+         "\n"
+         "  --lookup NAME|NUMBER  Show the matching entry without calling it\n"
+         "  --list [FILTER]       List entries whose names contain FILTER\n"
+         "  --buf SIZE            Use a buffer and its size as the first two arguments\n"
+         "                        SIZE is 1 to 4096 bytes. Dump the result in hex.\n"
+         "  --str TEXT            Use two arguments for TEXT and its byte length\n"
+         "  -h, --help, help      Show this help\n"
+         "\n"
+         "Examples\n"
+         "  syscall --list time\n"
+         "  syscall --lookup getpid\n"
+         "  syscall getpid\n"
+         "  syscall --buf 256 getcwd");
 }
 
 int cmd_syscall(int argc, char **argv)
@@ -483,12 +488,21 @@ int cmd_syscall(int argc, char **argv)
     args[2] = 0;
     nr = -1;
 
-    if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "help") == 0) {
+    if (argc < 2 || strcmp(argv[1], "--help") == 0 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "help")) {
         print_usage();
         return (argc < 2) ? 1 : 0;
     }
 
-    if (strcmp(argv[1], "--list") == 0) {
+    if (!strcmp(argv[1], "--lookup")) {
+        if (argc != 3 || (nr = resolve_syscall(argv[2])) < 0 || !(name = syscall_name(nr))) {
+            fprintf(stderr, "syscall: expected one known name or number\n");
+            return 1;
+        }
+        printf("%d  %s\n", nr, name);
+        return 0;
+    }
+    if (!strcmp(argv[1], "--list") || !strcmp(argv[1], "-l")) {
+        if (argc > 3) return 1;
         print_list((argc > 2) ? argv[2] : NULL);
         return 0;
     }
@@ -501,7 +515,7 @@ int cmd_syscall(int argc, char **argv)
             }
             buf_mode = 1;
             argi++;
-            buf_size = (int)strtol(argv[argi], NULL, 0);
+            if (parse_arg(argv[argi], &buf_size)) return 1;
             if (buf_size <= 0 || buf_size > 4096) {
                 printf("syscall: buffer size must be 1-4096\n");
                 return 1;
@@ -513,10 +527,9 @@ int cmd_syscall(int argc, char **argv)
                 return 1;
             }
             argi++;
-            if (nargs < 3)
-                args[nargs++] = (int)(uintptr_t)argv[argi];
-            if (nargs < 3)
-                args[nargs++] = (int)strlen(argv[argi]);
+            if (nargs > 1) return 1;
+            args[nargs++] = (int)(uintptr_t)argv[argi];
+            args[nargs++] = (int)strlen(argv[argi]);
             argi++;
         } else if (nr == -1) {
             nr_str = argv[argi];
@@ -528,12 +541,14 @@ int cmd_syscall(int argc, char **argv)
             }
             argi++;
         } else {
-            if (nargs < 3)
-                args[nargs++] = parse_arg(argv[argi]);
+            if (nargs >= 3) return 1;
+            if (parse_arg(argv[argi], &args[nargs])) return 1;
+            nargs++;
             argi++;
         }
     }
 
+    if (buf_mode && nargs > 1) return 1;
     if (nr < 0) {
         printf("syscall: missing syscall number or name\n");
         return 1;

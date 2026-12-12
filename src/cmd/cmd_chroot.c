@@ -6,32 +6,57 @@
 #include "cu.h"
 
 int cmd_chroot(int argc, char **argv) {
-    char *shell[3];
+    char *shell[3], **args;
+    const char *dir;
+    int pos, error;
 
-    if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
-        puts("Usage: chroot NEWROOT [COMMAND [ARG]...]");
-        puts("Run COMMAND with root directory set to NEWROOT.");
-        puts("If no command is given, run '$SHELL -i' (default: /bin/sh -i).");
-        return argc < 2;
+    pos = 1;
+    dir = "/";
+    if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+        puts("Usage: chroot [OPTIONS] [--] NEWROOT [COMMAND [ARG]...]\n"
+             "Run COMMAND with NEWROOT as /. Omit COMMAND to start an interactive shell.\n"
+             "\n"
+             "  -C, --chdir DIR  Start in absolute path DIR inside NEWROOT (default /)\n"
+             "  -h, --help       Show this help");
+        return 0;
     }
-    if (chroot(argv[1]) < 0) {
-        fprintf(stderr, "chroot: cannot change root directory to '%s': %s\n", argv[1], strerror(errno));
+    if (pos < argc && (!strcmp(argv[pos], "-C") || !strcmp(argv[pos], "--chdir"))) {
+        if (++pos >= argc || *argv[pos] != '/') {
+            fprintf(stderr, "chroot: expected an absolute working directory\n");
+            return 125;
+        }
+        dir = argv[pos++];
+    }
+    if (pos < argc && !strcmp(argv[pos], "--")) pos++;
+    else if (pos < argc && *argv[pos] == '-') {
+        fprintf(stderr, "chroot: invalid option '%s'\n", argv[pos]);
         return 125;
     }
-    if (chdir("/") < 0) {
-        fprintf(stderr, "chroot: cannot change directory to '/': %s\n", strerror(errno));
+    if (pos == argc) {
+        fprintf(stderr, "chroot: missing new root\n"
+                        "Usage: chroot [OPTIONS] [--] NEWROOT [COMMAND [ARG]...]\n"
+                        "Try 'chroot --help' for more information.\n");
         return 125;
     }
-    if (argc > 2) {
-        execvp(argv[2], argv + 2);
-        fprintf(stderr, "chroot: failed to run command '%s': %s\n", argv[2], strerror(errno));
-        return errno == ENOENT ? 127 : 126;
+    if (chroot(argv[pos])) {
+        perror(argv[pos]);
+        return 125;
     }
-    shell[0] = getenv("SHELL");
-    if (!shell[0] || !*shell[0]) shell[0] = "/bin/sh";
-    shell[1] = "-i";
-    shell[2] = NULL;
-    execv(shell[0], shell);
-    fprintf(stderr, "chroot: failed to run command '%s': %s\n", shell[0], strerror(errno));
-    return errno == ENOENT ? 127 : 126;
+    if (chdir(dir)) {
+        perror(dir);
+        return 125;
+    }
+    pos++;
+    if (pos < argc) args = argv + pos;
+    else {
+        shell[0] = getenv("SHELL");
+        if (!shell[0] || !*shell[0]) shell[0] = "/bin/sh";
+        shell[1] = "-i";
+        shell[2] = NULL;
+        args = shell;
+    }
+    execvp(args[0], args);
+    error = errno;
+    fprintf(stderr, "chroot: cannot run '%s': %s\n", args[0], strerror(error));
+    return error == ENOENT ? 127 : 126;
 }

@@ -1,10 +1,13 @@
 #include <stdio.h>
+#include <dirent.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <lebirun.h>
 #include <lebirun/syscall.h>
 #include "cu.h"
@@ -13,27 +16,12 @@
 #define LEBPKG_REPO_DIR    "/etc/lebpkg/repo"
 #define LEBPKG_DB_DIR      "/etc/lebpkg/installed"
 #define LEBPKG_IDX_DIR     "/etc/lebpkg/index"
-#define MAX_RESP_SIZE      (128 * 1024)
 #define MAX_URL_LEN        512
 #define MAX_LINE_LEN       256
 #define MAX_REPOS          8
 #define MAX_CATEGORIES     16
 #define LPKG_MAGIC         "LPKG"
 #define LPKG_VERSION       1
-#define MAX_PKG_FILES      64
-#define MAX_FILE_PATH      128
-
-typedef struct {
-    const char *url;
-    uint8_t *buffer;
-    uint64_t buffer_size;
-    uint64_t *out_size;
-    int *status_code;
-    int max_redirects;
-    uint8_t *headers_buf;
-    uint64_t headers_buf_size;
-    uint64_t *out_headers_len;
-} __attribute__((packed)) http_get_req_t;
 
 typedef struct {
     const char *url;
@@ -98,27 +86,19 @@ static int visit_lookup_pkg(const pkg_entry_t *entry, void *context) {
 }
 
 static int confirm_yn(const char *prompt) {
-    char c;
+    int c, yes;
+
     printf("%s [Y/n] ", prompt);
     fflush(stdout);
-    c = (char)getchar();
-    if (c == '\n' || c == 'Y' || c == 'y') return 1;
-    while (c != '\n' && c != EOF) c = (char)getchar();
-    return 0;
+    c = getchar();
+    yes = c == '\n' || c == 'Y' || c == 'y';
+    while (c != '\n' && c != EOF) c = getchar();
+    return yes;
 }
 
-static int lookup_pkg_deps(const char *pkg, char *deps, int deps_size) {
-    pkg_entry_t entry;
-    int result;
-
-    deps[0] = '\0';
-    result = lookup_pkg_entry(pkg, &entry);
-    if (result != 0) return result;
-    if (entry.depends[0]) {
-        strncpy(deps, entry.depends, (size_t)(deps_size - 1));
-        deps[deps_size - 1] = '\0';
-    }
-    return 0;
+static int valid_package(const char *name) {
+    return *name && *name != '-' && *name != '.' && !strpbrk(name, "/\r\n") &&
+           strlen(name) < sizeof(((pkg_entry_t *)0)->name);
 }
 
 static int get_installed_version(const char *pkg, char *ver, int ver_size);
@@ -148,40 +128,27 @@ static int lookup_pkg_entry(const char *pkg, pkg_entry_t *out) {
     return lookup.found ? 0 : -1;
 }
 
-static void print_usage(void) {
-    fprintf(stderr, "Usage: lebpkg <command> [options]\n");
-    fprintf(stderr, "Commands:\n");
-    fprintf(stderr, "  install <pkg>     Install a package\n");
-    fprintf(stderr, "  install -f <file> Install from local .lpkg file\n");
-    fprintf(stderr, "  remove <pkg>      Remove an installed package\n");
-    fprintf(stderr, "  upgrade           Upgrade outdated packages\n");
-    fprintf(stderr, "  list              List installed packages\n");
-    fprintf(stderr, "  update            Update package index\n");
-    fprintf(stderr, "  search <term>     Search for packages\n");
-    fprintf(stderr, "  info <pkg>        Show package details\n");
-    fprintf(stderr, "  help              Show this help\n");
-}
-
-static int http_get(const char *url, uint8_t *buf, uint64_t bufsz,
-                    uint64_t *got, int *status) {
-    http_get_req_t req;
-    uint64_t hdr_len;
-
-    if (!net_ready()) {
-        fprintf(stderr, "lebpkg: network not configured (run dhcp)\n");
-        return -1;
-    }
-    hdr_len = 0;
-    req.url = url;
-    req.buffer = buf;
-    req.buffer_size = bufsz;
-    req.out_size = got;
-    req.status_code = status;
-    req.max_redirects = 5;
-    req.headers_buf = NULL;
-    req.headers_buf_size = 0;
-    req.out_headers_len = &hdr_len;
-    return (int)leb_syscall1(LEB_SYSCALL_NET_HTTP_GET, (long)&req);
+static void print_usage(FILE *out) {
+    fputs("Usage: lebpkg COMMAND [OPTIONS] [ARG]...\n"
+          "Manage installed packages and the package index.\n"
+          "Installing, removing and upgrading require root. Anyone can preview.\n"
+          "\n"
+          "  list                 List installed packages\n"
+          "  search TERM...       Search the index for each term\n"
+          "  info PACKAGE...      Show package details\n"
+          "  update               Refresh the package index\n"
+          "  install PACKAGE...   Install packages by name\n"
+          "  install -f FILE...   Install local .lpkg files\n"
+          "  remove PACKAGE...    Remove installed packages\n"
+          "  upgrade [-n]         Upgrade installed packages\n"
+          "  help                 Show this help\n"
+          "\n"
+          "  -f, --file           Use local files with install\n"
+          "  -n, --dry-run        Preview an upgrade without installing anything\n"
+          "  -h, --help           Show this help\n\n"
+          "Examples\n"
+          "  lebpkg install -f ./package.lpkg\n"
+          "  lebpkg upgrade --dry-run\n", out);
 }
 
 static int http_get_alloc(const char *url, uint8_t **out_buf, uint64_t *out_size,
@@ -298,18 +265,15 @@ static void ensure_parent_dirs(const char *filepath) {
 }
 
 static int extract_lpkg(const uint8_t *data, uint32_t len, const pkg_entry_t *meta) {
-    uint16_t file_count;
-    uint32_t off;
-    int i;
-    uint16_t path_len;
-    uint32_t file_size;
-    char filepath[MAX_URL_LEN];
+    uint16_t file_count, path_len;
+    uint32_t off, file_size;
+    int i, pass, fd, failed;
+    char *filepath;
     char db_path[MAX_URL_LEN];
-    char file_list[8192];
-    char db_buf[8704];
-    int list_off;
-    int db_off;
+    char tmp[] = LEBPKG_DB_DIR "/.install.XXXXXX";
+    FILE *db;
 
+    if (!valid_package(meta->name)) return -1;
     if (len < 7) {
         fprintf(stderr, "lebpkg: package too small\n");
         return -1;
@@ -323,89 +287,69 @@ static int extract_lpkg(const uint8_t *data, uint32_t len, const pkg_entry_t *me
         return -1;
     }
 
-    file_count = (uint16_t)read_u16(data + 5);
-    off = 7;
-    list_off = 0;
-
-    for (i = 0; i < file_count; i++) {
-        if (off + 2 > len) {
-            fprintf(stderr, "lebpkg: truncated package (path len)\n");
-            return -1;
-        }
-        path_len = (uint16_t)read_u16(data + off);
-        off += 2;
-
-        if (path_len == 0 || path_len >= MAX_FILE_PATH || off + path_len > len) {
-            fprintf(stderr, "lebpkg: invalid file path in package\n");
-            return -1;
-        }
-        memcpy(filepath, data + off, path_len);
-        filepath[path_len] = '\0';
-        off += path_len;
-
-        if (off + 4 > len) {
-            fprintf(stderr, "lebpkg: truncated package (file size)\n");
-            return -1;
-        }
-        file_size = read_u32(data + off);
-        off += 4;
-
-        if (off + file_size > len) {
-            fprintf(stderr, "lebpkg: truncated package (file data)\n");
-            return -1;
-        }
-
-        if (filepath[0] != '/') {
-            fprintf(stderr, "lebpkg: skipping relative path '%s'\n", filepath);
-            off += file_size;
-            continue;
-        }
-
-        ensure_parent_dirs(filepath);
-        vfs_create(filepath, 7);
-        write_file_contents(filepath, (const char *)(data + off), file_size);
-        printf("  %s (%u bytes)\n", filepath, file_size);
-
-        if (list_off > 0 && list_off < (int)sizeof(file_list) - 1) {
-            file_list[list_off++] = '\n';
-        }
-        if (list_off + (int)path_len < (int)sizeof(file_list) - 1) {
-            memcpy(file_list + list_off, filepath, path_len);
-            list_off += path_len;
-        }
-        off += file_size;
-    }
-
-    file_list[list_off] = '\0';
-
+    file_count = read_u16(data + 5);
     vfs_mkdir(LEBPKG_CONF_DIR, 7);
     vfs_mkdir(LEBPKG_DB_DIR, 7);
     snprintf(db_path, sizeof(db_path), "%s/%s", LEBPKG_DB_DIR, meta->name);
-    db_off = snprintf(db_buf, sizeof(db_buf),
-                      "Package: %s\n"
-                      "Status: install ok installed\n"
-                      "Version: %s\n",
-                      meta->name,
-                      meta->version[0] ? meta->version : "unknown");
-    if (meta->depends[0] && db_off < (int)sizeof(db_buf))
-        db_off += snprintf(db_buf + db_off, sizeof(db_buf) - db_off, "Depends: %s\n", meta->depends);
-    if (meta->category[0] && db_off < (int)sizeof(db_buf))
-        db_off += snprintf(db_buf + db_off, sizeof(db_buf) - db_off, "Section: %s\n", meta->category);
-    if (meta->license[0] && db_off < (int)sizeof(db_buf))
-        db_off += snprintf(db_buf + db_off, sizeof(db_buf) - db_off, "License: %s\n", meta->license);
-    if (meta->description[0] && db_off < (int)sizeof(db_buf))
-        db_off += snprintf(db_buf + db_off, sizeof(db_buf) - db_off, "Description: %s\n", meta->description);
-    if (db_off < (int)sizeof(db_buf))
-        db_off += snprintf(db_buf + db_off, sizeof(db_buf) - db_off, "Files:\n");
-    if (db_off + list_off < (int)sizeof(db_buf)) {
-        memcpy(db_buf + db_off, file_list, list_off);
-        db_off += list_off;
+    fd = mkstemp(tmp);
+    if (fd < 0) return -1;
+    db = fdopen(fd, "w");
+    if (!db) {
+        close(fd);
+        unlink(tmp);
+        return -1;
     }
-    if (db_off < (int)sizeof(db_buf) - 1)
-        db_buf[db_off++] = '\n';
-    write_file_contents(db_path, db_buf, (unsigned int)db_off);
+    fprintf(db, "Package: %s\nStatus: install ok installed\nVersion: %s\n",
+            meta->name, *meta->version ? meta->version : "unknown");
+    if (*meta->depends) fprintf(db, "Depends: %s\n", meta->depends);
+    if (*meta->category) fprintf(db, "Section: %s\n", meta->category);
+    if (*meta->license) fprintf(db, "License: %s\n", meta->license);
+    if (*meta->description) fprintf(db, "Description: %s\n", meta->description);
+    fputs("Files:\n", db);
 
-    return 0;
+    failed = 1;
+    filepath = NULL;
+    for (pass = 0; pass < 2; pass++) {
+        off = 7;
+        for (i = 0; i < file_count; i++) {
+            if (len - off < 2) goto invalid;
+            path_len = read_u16(data + off);
+            off += 2;
+            if (!path_len || len - off < (uint32_t)path_len + 4) goto invalid;
+            filepath = strndup((const char *)data + off, path_len);
+            if (!filepath) goto done;
+            if (strlen(filepath) != path_len || filepath[0] != '/' || strpbrk(filepath, "\r\n"))
+                goto invalid;
+            off += path_len;
+            file_size = read_u32(data + off);
+            off += 4;
+            if (file_size > len - off || file_size > INT_MAX) goto invalid;
+            if (!pass) fprintf(db, "%s\n", filepath);
+            else {
+                ensure_parent_dirs(filepath);
+                vfs_create(filepath, 7);
+                if (write_file_contents(filepath, (const char *)data + off, file_size) < 0) {
+                    fprintf(stderr, "lebpkg: cannot write '%s'\n", filepath);
+                    goto done;
+                }
+                printf("  %s (%u bytes)\n", filepath, file_size);
+            }
+            free(filepath);
+            filepath = NULL;
+            off += file_size;
+        }
+        if (!pass && (fflush(db) || ferror(db) || fchmod(fd, 0644))) goto done;
+    }
+    failed = 0;
+    goto done;
+invalid:
+    fprintf(stderr, "lebpkg: invalid package entry %d\n", i + 1);
+done:
+    free(filepath);
+    if (fclose(db)) failed = 1;
+    if (!failed && !rename(tmp, db_path)) return 0;
+    unlink(tmp);
+    return -1;
 }
 
 static const char *skip_ws(const char *p) {
@@ -837,82 +781,92 @@ static int parse_manifest_categories(const char *json, char cats[][64], int max)
     return count;
 }
 
+static int fetch_index(const repo_t *repo, const char *name, uint8_t **data, uint64_t *size) {
+    char *url;
+    int status, ret;
+
+    if (asprintf(&url, "%s/%s/%s/index/%s", repo->base_url, repo->ver, repo->scope, name) < 0)
+        return -1;
+    printf("Fetching %s...\n", url);
+    *data = NULL;
+    *size = status = 0;
+    ret = http_get_alloc(url, data, size, &status);
+    free(url);
+    if (ret < 0 || status != 200 || !*data || !*size) {
+        if (*data && *size) munmap(*data, *size);
+        fprintf(stderr, "lebpkg: failed to fetch %s (status %d)\n", name, status);
+        return -1;
+    }
+    return 0;
+}
+
+static int save_index(const char *path, const uint8_t *data, size_t size) {
+    char tmp[] = LEBPKG_IDX_DIR "/.index.XXXXXX";
+    int fd, failed;
+    FILE *out;
+
+    fd = mkstemp(tmp);
+    if (fd < 0) return -1;
+    out = fdopen(fd, "wb");
+    if (!out) {
+        close(fd);
+        unlink(tmp);
+        return -1;
+    }
+    failed = fwrite(data, 1, size, out) != size || fchmod(fd, 0644);
+    if (fclose(out) || failed || rename(tmp, path)) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 static int cmd_lebpkg_update(void) {
     repo_t repos[MAX_REPOS];
-    int nrepos;
-    int i;
-    int c;
+    int nrepos, i, c, ncat, rc;
     uint8_t *buf;
     uint64_t got;
-    int status;
-    char url[MAX_URL_LEN];
+    char *manifest;
     char idx_path[MAX_URL_LEN];
-    int ret;
     char cat_files[MAX_CATEGORIES][64];
-    int ncat;
 
     nrepos = load_repos(repos, MAX_REPOS);
-    if (nrepos == 0) {
+    if (!nrepos) {
         fprintf(stderr, "lebpkg: no repositories configured\n");
         return 1;
     }
-
-    buf = malloc(MAX_RESP_SIZE);
-    if (!buf) {
-        fprintf(stderr, "lebpkg: out of memory\n");
-        return 1;
-    }
-
     vfs_mkdir(LEBPKG_CONF_DIR, 0755);
     vfs_mkdir(LEBPKG_IDX_DIR, 0755);
-
+    rc = 0;
     for (i = 0; i < nrepos; i++) {
-        snprintf(url, sizeof(url), "%s/%s/%s/index/index.json",
-                 repos[i].base_url, repos[i].ver, repos[i].scope);
-        printf("Fetching index from %s...\n", url);
-
-        got = 0;
-        status = 0;
-        ret = http_get(url, buf, MAX_RESP_SIZE - 1, &got, &status);
-        if (ret < 0 || status != 200) {
-            fprintf(stderr, "  Failed (status %d)\n", status);
+        if (fetch_index(&repos[i], "index.json", &buf, &got)) {
+            rc = 1;
             continue;
         }
-        buf[got] = '\0';
-
-        ncat = parse_manifest_categories((char *)buf, cat_files, MAX_CATEGORIES);
-        if (ncat == 0) {
-            fprintf(stderr, "  No categories in manifest\n");
+        manifest = strndup((char *)buf, got);
+        munmap(buf, got);
+        if (!manifest) return 1;
+        ncat = parse_manifest_categories(manifest, cat_files, MAX_CATEGORIES);
+        free(manifest);
+        if (!ncat) {
+            fprintf(stderr, "lebpkg: no categories in manifest\n");
+            rc = 1;
             continue;
         }
-
         for (c = 0; c < ncat; c++) {
-            snprintf(url, sizeof(url), "%s/%s/%s/index/%s",
-                     repos[i].base_url, repos[i].ver, repos[i].scope,
-                     cat_files[c]);
-            printf("  Fetching %s...\n", cat_files[c]);
-
-            got = 0;
-            status = 0;
-            ret = http_get(url, buf, MAX_RESP_SIZE - 1, &got, &status);
-            if (ret < 0 || status != 200) {
-                fprintf(stderr, "    Failed (status %d)\n", status);
+            if (fetch_index(&repos[i], cat_files[c], &buf, &got)) {
+                rc = 1;
                 continue;
             }
-            buf[got] = '\0';
-
-            snprintf(idx_path, sizeof(idx_path), "%s/index/%d_%s",
-                     LEBPKG_CONF_DIR, i, cat_files[c]);
-            if (write_file_contents(idx_path, (char *)buf, got) != (int)got) {
-                fprintf(stderr, "    Failed to save %s\n", idx_path);
-                continue;
-            }
-            printf("    Saved (%u bytes)\n", got);
+            snprintf(idx_path, sizeof(idx_path), "%s/%d_%s", LEBPKG_IDX_DIR, i, cat_files[c]);
+            if (save_index(idx_path, buf, got)) {
+                fprintf(stderr, "lebpkg: failed to save %s\n", idx_path);
+                rc = 1;
+            } else printf("    Saved (%llu bytes)\n", (unsigned long long)got);
+            munmap(buf, got);
         }
     }
-
-    free(buf);
-    return 0;
+    return rc;
 }
 
 static int visit_index_file(const char *path, pkg_visitor_t visitor,
@@ -1058,7 +1012,6 @@ static int download_and_install_pkg(const char *pkg, repo_t *repos, int nrepos) 
     int ret;
     int lookup_result;
     pkg_entry_t meta;
-    uint64_t map_len;
 
     lookup_result = lookup_pkg_entry(pkg, &meta);
     if (lookup_result == -2) {
@@ -1080,20 +1033,17 @@ static int download_and_install_pkg(const char *pkg, repo_t *repos, int nrepos) 
         got = 0;
         status = 0;
         ret = http_get_alloc(url, &buf, &got, &status);
-        if (ret < 0 || status != 200 || !buf || got == 0)
+        if (ret < 0 || status != 200 || !buf || !got || got > UINT32_MAX) {
+            if (buf && got) munmap(buf, got);
             continue;
-
+        }
         printf("Downloaded %u bytes, extracting...\n", (unsigned int)got);
-
-        if (extract_lpkg(buf, (uint32_t)got, &meta) < 0) {
+        ret = extract_lpkg(buf, (uint32_t)got, &meta);
+        munmap(buf, got);
+        if (ret < 0) {
             fprintf(stderr, "lebpkg: failed to extract package '%s'\n", pkg);
-            map_len = (got + 0xFFFu) & ~0xFFFu;
-            if (map_len > 0) munmap(buf, (size_t)map_len);
             return -1;
         }
-
-        map_len = (got + 0xFFFu) & ~0xFFFu;
-        if (map_len > 0) munmap(buf, (size_t)map_len);
         printf("Package '%s' installed successfully.\n", pkg);
         return 0;
     }
@@ -1102,100 +1052,54 @@ static int download_and_install_pkg(const char *pkg, repo_t *repos, int nrepos) 
     return -1;
 }
 
-static int pkg_exists_in_index(const char *pkg) {
-    pkg_entry_t entry;
-    int result;
-
-    result = lookup_pkg_entry(pkg, &entry);
-    if (result == -2) return -1;
-    return result == 0;
-}
-
 static int cmd_lebpkg_install(const char *pkg) {
     repo_t repos[MAX_REPOS];
-    int nrepos;
-    char deps[128];
-    char dep_list[8][64];
-    int ndeps;
-    char *p;
-    char *tok;
-    int i;
-    int exists;
-    int dep_result;
+    pkg_entry_t entry;
+    int nrepos, result;
+    char *dep, *end, *next;
 
     if (is_pkg_installed(pkg)) {
         printf("Package '%s' is already installed.\n", pkg);
         return 0;
     }
-
     nrepos = load_repos(repos, MAX_REPOS);
-    if (nrepos == 0) {
+    if (!nrepos) {
         fprintf(stderr, "lebpkg: no repositories configured\n");
         return 1;
     }
-
-    exists = pkg_exists_in_index(pkg);
-    if (exists < 0) {
+    result = lookup_pkg_entry(pkg, &entry);
+    if (result == -2) {
         fprintf(stderr, "lebpkg: cannot read package index\n");
         return 1;
     }
-    if (!exists) {
-        fprintf(stderr, "lebpkg: package '%s' not found in any repository\n", pkg);
-        fprintf(stderr, "Try running 'lebpkg update' first.\n");
+    if (result) {
+        fprintf(stderr, "lebpkg: package '%s' not found, try 'lebpkg update'\n", pkg);
         return 1;
     }
-
-    ndeps = 0;
-    dep_result = lookup_pkg_deps(pkg, deps, sizeof(deps));
-    if (dep_result == -2) {
-        fprintf(stderr, "lebpkg: cannot read package index\n");
-        return 1;
-    }
-    if (dep_result == 0 && deps[0]) {
-        p = deps;
-        while (*p && ndeps < 8) {
-            while (*p == ' ' || *p == ',') p++;
-            if (!*p) break;
-            tok = p;
-            while (*p && *p != ',' && *p != ' ') p++;
-            if (p > tok) {
-                i = (int)(p - tok);
-                if (i >= 64) i = 63;
-                memcpy(dep_list[ndeps], tok, (size_t)i);
-                dep_list[ndeps][i] = '\0';
-                ndeps++;
-            }
-        }
-    }
-
     printf("Package: %s\n", pkg);
-    if (ndeps > 0) {
-        printf("The following dependencies will also be installed:\n");
-        for (i = 0; i < ndeps; i++) {
-            if (is_pkg_installed(dep_list[i]))
-                printf("  %s (already installed)\n", dep_list[i]);
-            else
-                printf("  %s\n", dep_list[i]);
+    end = entry.depends + strlen(entry.depends);
+    for (dep = entry.depends; dep < end; dep = next) {
+        dep += strspn(dep, ", \t");
+        if (dep == end) break;
+        next = dep + strcspn(dep, ", \t");
+        if (next < end) *next++ = '\0';
+        if (!valid_package(dep) || !strcmp(dep, pkg)) {
+            fprintf(stderr, "lebpkg: invalid dependency '%s'\n", dep);
+            return 1;
+        }
+        printf("  Requires %s%s\n", dep, is_pkg_installed(dep) ? " (installed)" : "");
+    }
+    if (!confirm_yn("Install?")) return 1;
+    for (dep = entry.depends; dep < end; dep = next) {
+        dep += strspn(dep, ", \t");
+        if (dep == end) break;
+        next = dep + strlen(dep) + 1;
+        if (!is_pkg_installed(dep) && download_and_install_pkg(dep, repos, nrepos) < 0) {
+            fprintf(stderr, "lebpkg: failed to install dependency '%s'\n", dep);
+            return 1;
         }
     }
-    if (!confirm_yn("Install?")) {
-        printf("Aborted.\n");
-        return 1;
-    }
-
-    if (download_and_install_pkg(pkg, repos, nrepos) < 0)
-        return 1;
-
-    for (i = 0; i < ndeps; i++) {
-        if (is_pkg_installed(dep_list[i])) {
-            printf("Dependency '%s' is already installed, skipping.\n", dep_list[i]);
-            continue;
-        }
-        if (download_and_install_pkg(dep_list[i], repos, nrepos) < 0)
-            fprintf(stderr, "lebpkg: warning: failed to install dependency '%s'\n", dep_list[i]);
-    }
-
-    return 0;
+    return download_and_install_pkg(pkg, repos, nrepos) < 0;
 }
 
 static int cmd_lebpkg_install_file(const char *path) {
@@ -1230,7 +1134,7 @@ static int cmd_lebpkg_install_file(const char *path) {
         return 1;
     }
 
-    if (fsize == 0 || fsize > MAX_RESP_SIZE) {
+    if (fsize == 0 || fsize > INT_MAX) {
         fprintf(stderr, "lebpkg: file too large or empty\n");
         vfs_close_fd(fd);
         return 1;
@@ -1251,7 +1155,7 @@ static int cmd_lebpkg_install_file(const char *path) {
     }
     vfs_close_fd(fd);
 
-    if (total < 7) {
+    if (total != fsize || total < 7) {
         fprintf(stderr, "lebpkg: file too small to be a valid package\n");
         free(buf);
         return 1;
@@ -1261,7 +1165,12 @@ static int cmd_lebpkg_install_file(const char *path) {
     while (base > path && *(base - 1) != '/') base--;
     dot = base + strlen(base) - 5;
     name_len = (int)(dot - base);
-    if (name_len <= 0 || name_len >= (int)sizeof(pkg_name)) name_len = (int)sizeof(pkg_name) - 1;
+    if (name_len <= 0 || name_len >= (int)sizeof(pkg_name) || *base == '.' || *base == '-' ||
+        strpbrk(base, "\r\n")) {
+        fprintf(stderr, "lebpkg: invalid local package name\n");
+        free(buf);
+        return 1;
+    }
     memcpy(pkg_name, base, (size_t)name_len);
     pkg_name[name_len] = '\0';
     memset(&meta, 0, sizeof(meta));
@@ -1284,52 +1193,46 @@ static int cmd_lebpkg_install_file(const char *path) {
 
 static int remove_pkg_files(const char *pkg) {
     char db_path[MAX_URL_LEN];
-    char *buf;
+    FILE *db;
     char *line;
-    char *next;
-    int rd;
-    int removed;
-    int ret;
+    size_t cap;
+    ssize_t n;
+    int removed, failed, files;
 
     snprintf(db_path, sizeof(db_path), "%s/%s", LEBPKG_DB_DIR, pkg);
-
-    buf = malloc(MAX_RESP_SIZE);
-    if (!buf) {
-        fprintf(stderr, "lebpkg: out of memory\n");
+    db = fopen(db_path, "r");
+    if (!db) {
+        perror(db_path);
         return 1;
     }
-
-    rd = read_file_contents(db_path, buf, MAX_RESP_SIZE);
-    if (rd <= 0) {
-        fprintf(stderr, "lebpkg: package '%s' is not installed\n", pkg);
-        free(buf);
-        return 1;
-    }
-
-    removed = 0;
-    line = buf;
-    while (line && *line) {
-        next = strchr(line, '\n');
-        if (next) { *next = '\0'; next++; }
-        if (*line && *line == '/') {
-            if (vfs_unlink(line) >= 0) {
-                printf("  removed %s\n", line);
-                removed++;
-            }
+    line = NULL;
+    cap = removed = failed = files = 0;
+    while ((n = getline(&line, &cap, db)) >= 0) {
+        if (n && line[n - 1] == '\n') line[--n] = '\0';
+        if (!files) {
+            files = !strcmp(line, "Files:");
+            continue;
         }
-        line = next;
+        if (!n) continue;
+        if (*line != '/') {
+            failed = 1;
+            break;
+        }
+        if (!unlink(line)) {
+            printf("  removed %s\n", line);
+            removed++;
+        } else if (errno != ENOENT) {
+            perror(line);
+            failed = 1;
+        }
     }
-
-    ret = vfs_unlink(db_path);
-    if (ret < 0)
-        ret = unlink(db_path);
-    if (ret < 0) {
-        fprintf(stderr, "lebpkg: failed to remove package database entry for '%s'\n", pkg);
-        free(buf);
+    free(line);
+    if (!files || !feof(db) || ferror(db)) failed = 1;
+    if (fclose(db) || failed || unlink(db_path)) {
+        fprintf(stderr, "lebpkg: failed to remove '%s' completely\n", pkg);
         return 1;
     }
     printf("Package '%s' removed (%d files).\n", pkg, removed);
-    free(buf);
     return 0;
 }
 
@@ -1356,24 +1259,18 @@ static int cmd_lebpkg_remove(const char *pkg) {
 
 static int cmd_lebpkg_info(const char *pkg) {
     char db_path[MAX_URL_LEN];
-    char *buf;
-    int rd;
-    int installed;
-    int lookup_result;
+    FILE *db;
+    char *line;
+    size_t cap;
+    int lookup_result, files, failed;
     pkg_entry_t entry;
 
-    installed = 0;
     snprintf(db_path, sizeof(db_path), "%s/%s", LEBPKG_DB_DIR, pkg);
-
-    buf = malloc(4096);
-    if (!buf) {
-        fprintf(stderr, "lebpkg: out of memory\n");
+    db = fopen(db_path, "r");
+    if (!db && errno != ENOENT) {
+        perror(db_path);
         return 1;
     }
-
-    rd = read_file_contents(db_path, buf, 4096);
-    if (rd > 0) installed = 1;
-
     lookup_result = lookup_pkg_entry(pkg, &entry);
     if (lookup_result == 0) {
         printf("Name:        %s\n", entry.name);
@@ -1387,190 +1284,150 @@ static int cmd_lebpkg_info(const char *pkg) {
             printf("Depends:     %s\n", entry.depends);
         if (entry.arch[0])
             printf("Arch:        %s\n", entry.arch);
-        printf("Installed:   %s\n", installed ? "yes" : "no");
-        if (installed) {
-            rd = read_file_contents(db_path, buf, 4096);
-            if (rd > 0)
-                printf("Files:\n%s\n", buf);
-        }
-        free(buf);
-        return 0;
-    }
-
-    if (lookup_result == -2) {
-        fprintf(stderr, "lebpkg: cannot read package index\n");
-        free(buf);
+        printf("Installed:   %s\n", db ? "yes" : "no");
+        if (!db) return 0;
+    } else if (db) printf("Package: %s (installed)\n", pkg);
+    else {
+        if (lookup_result == -2) fprintf(stderr, "lebpkg: cannot read package index\n");
+        else fprintf(stderr, "lebpkg: package '%s' not found\n", pkg);
         return 1;
     }
-
-    if (installed) {
-        printf("Package: %s (installed)\n", pkg);
-        rd = read_file_contents(db_path, buf, 4096);
-        if (rd > 0)
-            printf("Files:\n%s\n", buf);
-        free(buf);
-        return 0;
+    line = NULL;
+    cap = files = 0;
+    while (getline(&line, &cap, db) >= 0) {
+        if (!strcmp(line, "Files:\n")) files = 1;
+        if (files || lookup_result) fputs(line, stdout);
     }
-
-    fprintf(stderr, "lebpkg: package '%s' not found\n", pkg);
-    free(buf);
-    return 1;
+    failed = ferror(db) || !feof(db);
+    free(line);
+    fclose(db);
+    return failed;
 }
 
-static int cmd_lebpkg_upgrade(void) {
-    int fd;
-    char name[64];
-    unsigned int type;
-    unsigned int idx;
-    char installed_ver[32];
-    char index_ver[32];
-    char *upgrade_list[64];
-    char upgrade_vers[64][32];
-    int nupgrade;
-    int i;
+static int cmd_lebpkg_upgrade(int preview) {
+    DIR *dir;
+    struct dirent *entry;
+    char installed[32], available[32];
+    char **names, **tmp;
+    size_t count, capacity, i;
     repo_t repos[MAX_REPOS];
-    int nrepos;
+    int nrepos, rc, result;
 
-    fd = vfs_open(LEBPKG_DB_DIR, 0);
-    if (fd < 0) {
-        printf("No packages installed.\n");
-        return 0;
+    dir = opendir(LEBPKG_DB_DIR);
+    if (!dir) {
+        if (errno == ENOENT) {
+            puts("No packages installed.");
+            return 0;
+        }
+        perror(LEBPKG_DB_DIR);
+        return 1;
     }
-
-    nupgrade = 0;
-    idx = 0;
+    names = NULL;
+    count = capacity = 0;
+    rc = 1;
     for (;;) {
-        if (vfs_readdir(fd, name, &type, idx) < 0) break;
-        idx++;
-        if (type != 1) continue;
-        if (get_installed_version(name, installed_ver, sizeof(installed_ver)) < 0)
-            installed_ver[0] = '\0';
-        if (lookup_pkg_version(name, index_ver, sizeof(index_ver)) < 0)
-            continue;
-        if (installed_ver[0] && strcmp(installed_ver, index_ver) == 0)
-            continue;
-        if (nupgrade < 64) {
-            upgrade_list[nupgrade] = malloc(64);
-            if (!upgrade_list[nupgrade]) continue;
-            strncpy(upgrade_list[nupgrade], name, 63);
-            upgrade_list[nupgrade][63] = '\0';
-            strncpy(upgrade_vers[nupgrade], index_ver, 31);
-            upgrade_vers[nupgrade][31] = '\0';
-            nupgrade++;
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry) {
+            if (errno) goto failed;
+            break;
+        }
+        if (entry->d_name[0] == '.' || entry->d_type == DT_DIR) continue;
+        if (!valid_package(entry->d_name)) continue;
+        result = lookup_pkg_version(entry->d_name, available, sizeof(available));
+        if (result == -2) {
+            fprintf(stderr, "lebpkg: cannot read package index\n");
+            closedir(dir);
+            goto done;
+        }
+        if (result) continue;
+        if (get_installed_version(entry->d_name, installed, sizeof(installed)) < 0)
+            strcpy(installed, "unknown");
+        if (!strcmp(installed, available)) continue;
+        if (count == capacity) {
+            capacity = capacity ? capacity * 2 : 8;
+            tmp = realloc(names, capacity * sizeof(*names));
+            if (!tmp) goto failed;
+            names = tmp;
+        }
+        names[count] = strdup(entry->d_name);
+        if (!names[count]) goto failed;
+        if (!count) puts("Available upgrades:");
+        printf("  %s (%s -> %s)\n", names[count++], installed, available);
+    }
+    closedir(dir);
+    if (!count) puts("All packages are up to date.");
+    if (!count || preview) {
+        rc = 0;
+        goto done;
+    }
+    if (!confirm_yn("Upgrade?")) goto done;
+    nrepos = load_repos(repos, MAX_REPOS);
+    if (!nrepos) {
+        fprintf(stderr, "lebpkg: no repositories configured\n");
+        goto done;
+    }
+    rc = 0;
+    for (i = 0; i < count; i++) {
+        printf("Upgrading %s...\n", names[i]);
+        if (download_and_install_pkg(names[i], repos, nrepos) < 0) {
+            fprintf(stderr, "lebpkg: failed to upgrade '%s'\n", names[i]);
+            rc = 1;
         }
     }
-    vfs_close_fd(fd);
-
-    if (nupgrade == 0) {
-        printf("All packages are up to date.\n");
-        return 0;
-    }
-
-    printf("The following packages will be upgraded:\n");
-    for (i = 0; i < nupgrade; i++) {
-        if (get_installed_version(upgrade_list[i], installed_ver, sizeof(installed_ver)) == 0)
-            printf("  %s (%s -> %s)\n", upgrade_list[i], installed_ver, upgrade_vers[i]);
-        else
-            printf("  %s (unknown -> %s)\n", upgrade_list[i], upgrade_vers[i]);
-    }
-
-    if (!confirm_yn("Upgrade?")) {
-        printf("Aborted.\n");
-        for (i = 0; i < nupgrade; i++) free(upgrade_list[i]);
-        return 1;
-    }
-
-    nrepos = load_repos(repos, MAX_REPOS);
-    if (nrepos == 0) {
-        fprintf(stderr, "lebpkg: no repositories configured\n");
-        for (i = 0; i < nupgrade; i++) free(upgrade_list[i]);
-        return 1;
-    }
-
-    for (i = 0; i < nupgrade; i++) {
-        printf("Upgrading %s...\n", upgrade_list[i]);
-        if (download_and_install_pkg(upgrade_list[i], repos, nrepos) < 0)
-            fprintf(stderr, "lebpkg: warning: failed to upgrade '%s'\n", upgrade_list[i]);
-    }
-
-    for (i = 0; i < nupgrade; i++) free(upgrade_list[i]);
-    return 0;
+    goto done;
+failed:
+    perror("lebpkg");
+    closedir(dir);
+done:
+    for (i = 0; i < count; i++) free(names[i]);
+    free(names);
+    return rc;
 }
 
 int cmd_lebpkg(int argc, char **argv) {
-    if (argc < 2) {
-        print_usage();
-        return 1;
-    }
+    const char *cmd;
+    int (*action)(const char *);
+    int i, rc, preview;
 
-    if (strcmp(argv[1], "install") == 0) {
-        if (getuid() != 0) {
-            fprintf(stderr, "lebpkg: install requires root\n");
-            return 1;
-        }
-        if (argc < 3) {
-            fprintf(stderr, "Usage: lebpkg install <package>\n");
-            fprintf(stderr, "       lebpkg install -f <file.lpkg>\n");
-            return 1;
-        }
-        if (strcmp(argv[2], "-f") == 0) {
-            if (argc < 4) {
-                fprintf(stderr, "Usage: lebpkg install -f <file.lpkg>\n");
-                return 1;
-            }
-            return cmd_lebpkg_install_file(argv[3]);
-        }
-        return cmd_lebpkg_install(argv[2]);
-    }
-
-    if (strcmp(argv[1], "remove") == 0) {
-        if (getuid() != 0) {
-            fprintf(stderr, "lebpkg: remove requires root\n");
-            return 1;
-        }
-        if (argc < 3) {
-            fprintf(stderr, "Usage: lebpkg remove <package>\n");
-            return 1;
-        }
-        return cmd_lebpkg_remove(argv[2]);
-    }
-
-    if (strcmp(argv[1], "upgrade") == 0) {
-        if (getuid() != 0) {
-            fprintf(stderr, "lebpkg: upgrade requires root\n");
-            return 1;
-        }
-        return cmd_lebpkg_upgrade();
-    }
-
-    if (strcmp(argv[1], "list") == 0)
-        return cmd_lebpkg_list();
-
-    if (strcmp(argv[1], "update") == 0)
-        return cmd_lebpkg_update();
-
-    if (strcmp(argv[1], "search") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Usage: lebpkg search <term>\n");
-            return 1;
-        }
-        return cmd_lebpkg_search(argv[2]);
-    }
-
-    if (strcmp(argv[1], "info") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Usage: lebpkg info <package>\n");
-            return 1;
-        }
-        return cmd_lebpkg_info(argv[2]);
-    }
-
-    if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0) {
-        print_usage();
+    if (argc < 2) goto usage;
+    cmd = argv[1];
+    if (!strcmp(cmd, "help") || !strcmp(cmd, "-h") || !strcmp(cmd, "--help")) {
+        print_usage(stdout);
         return 0;
     }
-
-    fprintf(stderr, "lebpkg: unknown command '%s'\n", argv[1]);
-    print_usage();
+    if (!strcmp(cmd, "list") && argc == 2) return cmd_lebpkg_list();
+    if (!strcmp(cmd, "update") && argc == 2) return cmd_lebpkg_update();
+    preview = argc == 3 && (!strcmp(argv[2], "-n") || !strcmp(argv[2], "--dry-run"));
+    if (!strcmp(cmd, "upgrade") && preview) return cmd_lebpkg_upgrade(1);
+    if ((!strcmp(cmd, "install") || !strcmp(cmd, "remove") || !strcmp(cmd, "upgrade")) && getuid()) {
+        fprintf(stderr, "lebpkg: %s requires root\n", cmd);
+        return 1;
+    }
+    if (!strcmp(cmd, "upgrade") && argc == 2) return cmd_lebpkg_upgrade(0);
+    i = 2;
+    if (!strcmp(cmd, "install")) {
+        action = cmd_lebpkg_install;
+        if (argc > i && (!strcmp(argv[i], "-f") || !strcmp(argv[i], "--file"))) {
+            action = cmd_lebpkg_install_file;
+            i++;
+        }
+    } else if (!strcmp(cmd, "remove")) action = cmd_lebpkg_remove;
+    else if (!strcmp(cmd, "info")) action = cmd_lebpkg_info;
+    else if (!strcmp(cmd, "search")) action = cmd_lebpkg_search;
+    else goto usage;
+    if (i < argc && !strcmp(argv[i], "--")) i++;
+    if (i == argc) goto usage;
+    rc = 0;
+    for (; i < argc; i++) {
+        if (action != cmd_lebpkg_install_file && action != cmd_lebpkg_search &&
+            !valid_package(argv[i])) {
+            fprintf(stderr, "lebpkg: invalid package name '%s'\n", argv[i]);
+            rc = 1;
+        } else if (action(argv[i])) rc = 1;
+    }
+    return rc;
+usage:
+    print_usage(stderr);
     return 1;
 }

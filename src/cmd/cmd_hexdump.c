@@ -1,92 +1,98 @@
+#include <errno.h>
+#include <getopt.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "cu.h"
 
-#define O_RDONLY 0
-#define HEX_BUFSZ 256
-#define HEX_COLS 16
+static void dump_row(const unsigned char *buf, size_t count, size_t offset, int canonical) {
+    size_t i;
+
+    printf("%08zx  ", offset);
+    for (i = 0; i < 16; i++) {
+        if (i == 8) putchar(' ');
+        if (i < count) printf("%02x ", buf[i]);
+        else fputs("   ", stdout);
+    }
+    if (canonical) {
+        fputs(" |", stdout);
+        for (i = 0; i < count; i++) putchar(buf[i] >= 32 && buf[i] < 127 ? buf[i] : '.');
+        putchar('|');
+    }
+    putchar('\n');
+}
 
 int cmd_hexdump(int argc, char **argv) {
-    int i;
-    int fd;
-    int rd;
-    int j;
-    int offset;
-    char path[256];
-    unsigned char buf[HEX_BUFSZ];
-    int canonical;
+    static const struct option options[] = {
+        {"canonical", no_argument, NULL, 'C'},
+        {"length", required_argument, NULL, 'n'},
+        {"skip", required_argument, NULL, 's'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    unsigned char buf[16];
+    size_t count, offset, skip, limit, value;
+    int opt, canonical, c, rc, i;
+    const char *path;
+    char *end;
+    FILE *in;
 
-    canonical = 0;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: hexdump [-C] <file>");
-            puts("Display file contents in hexadecimal.");
-            puts("  -C  canonical hex+ASCII display");
-            return 0;
-        }
-        if (strcmp(argv[i], "-C") == 0) {
-            canonical = 1;
-        }
-    }
-
-    for (i = 1; i < argc; i++) {
-        if (argv[i][0] == '-') continue;
-
-        if (cu_path_abs(argv[i], path, sizeof(path)) < 0) {
-            fprintf(stderr, "hexdump: invalid path '%s'\n", argv[i]);
-            return 1;
-        }
-
-        fd = vfs_open(path, O_RDONLY);
-        if (fd < 0) {
-            fprintf(stderr, "hexdump: cannot open '%s'\n", path);
-            return 1;
-        }
-
-        offset = 0;
-        while ((rd = vfs_read_fd(fd, buf, HEX_BUFSZ)) > 0) {
-            for (j = 0; j < rd; j += HEX_COLS) {
-                int k;
-                int cols;
-
-                cols = rd - j;
-                if (cols > HEX_COLS) cols = HEX_COLS;
-
-                printf("%08x  ", offset + j);
-
-                for (k = 0; k < HEX_COLS; k++) {
-                    if (k == 8) putchar(' ');
-                    if (k < cols) {
-                        printf("%02x ", buf[j + k]);
-                    } else {
-                        printf("   ");
-                    }
-                }
-
-                if (canonical) {
-                    printf(" |");
-                    for (k = 0; k < cols; k++) {
-                        unsigned char c;
-                        c = buf[j + k];
-                        if (c >= 0x20 && c <= 0x7e) {
-                            putchar(c);
-                        } else {
-                            putchar('.');
-                        }
-                    }
-                    putchar('|');
-                }
-
-                putchar('\n');
+    count = offset = skip = canonical = rc = 0;
+    limit = SIZE_MAX;
+    while ((opt = getopt_long(argc, argv, "Cn:s:h", options, NULL)) != -1) {
+        if (opt == 'C') canonical = 1;
+        else if (opt == 'n' || opt == 's') {
+            errno = 0;
+            value = strtoul(optarg, &end, 0);
+            if (*optarg < '0' || *optarg > '9' || *end || errno) {
+                fprintf(stderr, "hexdump: invalid byte count '%s'\n", optarg);
+                return 1;
             }
-            offset += rd;
-        }
-
-        vfs_close_fd(fd);
-        return 0;
+            if (opt == 'n') limit = value;
+            else skip = value;
+        } else if (opt == 'h') {
+            puts("Usage: hexdump [OPTIONS] [FILE]...\n"
+                 "Show files as one hexadecimal stream. Use - or omit FILE for standard input.\n"
+                 "\n"
+                 "  -C, --canonical     Include an ASCII column\n"
+                 "  -s, --skip OFFSET   Skip OFFSET bytes before displaying data\n"
+                 "  -n, --length COUNT  Display at most COUNT bytes\n"
+                 "  -h, --help          Show this help\n"
+                 "\n"
+                 "Use decimal, hexadecimal (0x prefix) or octal (leading 0) byte counts.\n"
+                 "Example: hexdump -C -s 0x10 -n 32 file.bin");
+            return 0;
+        } else return 1;
     }
-
-    fprintf(stderr, "hexdump: missing file operand\n");
-    return 1;
+    i = optind;
+    do {
+        path = i < argc ? argv[i] : "-";
+        in = !strcmp(path, "-") ? stdin : fopen(path, "r");
+        if (!in) {
+            perror(path);
+            rc = 1;
+            continue;
+        }
+        while (limit && (c = getc_unlocked(in)) != EOF) {
+            if (skip) skip--;
+            else {
+                buf[count++] = c;
+                limit--;
+            }
+            offset++;
+            if (count == sizeof(buf)) {
+                dump_row(buf, count, offset - count, canonical);
+                count = 0;
+                if (ferror(stdout)) break;
+            }
+        }
+        if (ferror(in)) {
+            perror(path);
+            rc = 1;
+        }
+        if (in != stdin) fclose(in);
+    } while (limit && !ferror(stdout) && ++i < argc);
+    if (count) dump_row(buf, count, offset - count, canonical);
+    if (canonical) printf("%08zx\n", offset);
+    return fflush(stdout) || ferror(stdout) || rc;
 }

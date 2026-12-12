@@ -4,7 +4,6 @@
 
 #include "cu.h"
 
-#define FB_CAPS_WORDS 1056
 #define MAX_DIMENSION 16384u
 #define MAX_REFRESH_RATE 200u
 
@@ -29,8 +28,15 @@ enum {
 };
 
 static void print_usage(void) {
-    printf("Usage: cres <width> <height> [refresh_rate]\n");
-    printf("       cres info\n");
+    puts("Usage: cres WIDTH HEIGHT [HZ]\n"
+         "       cres WIDTHxHEIGHT[@HZ]\n"
+         "       cres info\n"
+         "Set the display resolution in pixels and optionally the refresh rate in Hz.\n"
+         "\n"
+         "  info, --info  Show the current display mode\n"
+         "  -h, --help    Show this help\n"
+         "\n"
+         "Example: cres 1024x768");
 }
 
 static int parse_positive(const char *input, const char *label, unsigned int limit, unsigned int *out) {
@@ -66,7 +72,7 @@ static int run_info(void) {
     printf("Text layout          : %u cols x %u rows (font %ux%u)\n", caps[CAP_COLS], caps[CAP_ROWS], font_w, font_h);
     printf("Hardware ceiling     : %ux%u (pitch %u bytes)\n", hw_w, hw_h, caps[CAP_MAX_PITCH]);
     printf("Framebuffer memory   : %u bytes\n", caps[CAP_VRAM_BYTES]);
-    
+
     if (caps[CAP_FLAGS] & 1u) {
         if (caps[CAP_FLAGS] & 2u)
             driver_name = "BGA";
@@ -82,6 +88,8 @@ static int run_info(void) {
 
 int cmd_cres(int argc, char **argv) {
     unsigned int width, height, refresh;
+    unsigned int caps[64];
+    char *height_arg, *rate_arg, *mode;
     int result;
 
     if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
@@ -89,40 +97,31 @@ int cmd_cres(int argc, char **argv) {
         return (argc < 2) ? 1 : 0;
     }
 
-    if (strcmp(argv[1], "info") == 0) {
-        return run_info();
-    }
-
-    if (argc < 3) {
-        fprintf(stderr, "Error: Height argument required\n");
+    if (argc == 2 && (!strcmp(argv[1], "info") || !strcmp(argv[1], "--info"))) return run_info();
+    if (argc > 4 || (argc == 2 && !strchr(argv[1], 'x'))) {
         print_usage();
         return 1;
     }
-
-    width = 0;
-    height = 0;
+    mode = strdup(argv[1]);
+    if (!mode) return 1;
+    if (argc == 2) {
+        height_arg = strchr(mode, 'x');
+        *height_arg++ = '\0';
+        rate_arg = strchr(height_arg, '@');
+        if (rate_arg) *rate_arg++ = '\0';
+    } else {
+        height_arg = argv[2];
+        rate_arg = argv[3];
+    }
     refresh = 60;
-
-    if (parse_positive(argv[1], "width", MAX_DIMENSION, &width) != 0) {
-        return 1;
-    }
-    if (parse_positive(argv[2], "height", MAX_DIMENSION, &height) != 0) {
-        return 1;
-    }
-    if (argc >= 4) {
-        if (parse_positive(argv[3], "refresh rate", MAX_REFRESH_RATE, &refresh) != 0) {
-            return 1;
-        }
-    }
-
+    result = parse_positive(mode, "width", MAX_DIMENSION, &width) ||
+             parse_positive(height_arg, "height", MAX_DIMENSION, &height) ||
+             (rate_arg && parse_positive(rate_arg, "refresh rate", MAX_REFRESH_RATE, &refresh));
+    free(mode);
+    if (result) return 1;
     printf("Setting resolution to %ux%u @ %uHz\n", width, height, refresh);
-    {
-        unsigned int caps[64];
-        int rc = fb_getcaps(caps, sizeof(caps) / sizeof(caps[0]));
-        if (rc == 0 && (caps[CAP_FLAGS] & 4u)) {
-            printf("Looks like you're using Cirrus VGA! Changing resolutions may be limited, and usage on different resolutions may be glitchy. If you're using QEMU, consider switching to QXL or STD VGA.\n");
-        }
-    }
+    if (!fb_getcaps(caps, sizeof(caps) / sizeof(*caps)) && (caps[CAP_FLAGS] & 4u))
+        puts("Cirrus VGA may have limited resolution support.");
     result = fb_set_mode(width, height, refresh);
 
     switch (result) {

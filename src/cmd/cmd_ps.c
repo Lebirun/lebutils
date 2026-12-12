@@ -1,195 +1,133 @@
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <getopt.h>
+#include <limits.h>
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #include "cu.h"
 
-#define O_RDONLY 0
-#define PS_BUFSZ 512
+static int matches(const char *list, long pid) {
+    long value;
+    char *end;
+    int found;
 
-struct ps_entry {
-    int pid;
-    int ppid;
-    char name[32];
-    char state;
-    unsigned long vsize;
-};
-
-static int ps_read_file(const char *path, char *buf, int bufsz) {
-    int fd;
-    int rd;
-    int total;
-
-    fd = vfs_open(path, O_RDONLY);
-    if (fd < 0) return -1;
-
-    total = 0;
-    while (total < bufsz - 1 && (rd = vfs_read_fd(fd, buf + total, bufsz - 1 - total)) > 0) {
-        total += rd;
-    }
-    buf[total] = '\0';
-    vfs_close_fd(fd);
-    return total;
-}
-
-static void ps_parse_stat(const char *buf, struct ps_entry *e) {
-    const char *p;
-    const char *name_start;
-    const char *name_end;
-    int field;
-    int ni;
-    int sign;
-
-    p = buf;
-    e->pid = 0;
-    sign = 1;
-    if (*p == '-') {
-        sign = -1;
-        p++;
-    }
-    while (*p >= '0' && *p <= '9') {
-        e->pid = e->pid * 10 + (*p - '0');
-        p++;
-    }
-    e->pid *= sign;
-    while (*p == ' ') p++;
-
-    if (*p == '(') {
-        p++;
-        name_start = p;
-        name_end = p;
-        while (*p && *p != ')') {
-            name_end = p;
-            p++;
-        }
-        ni = 0;
-        while (name_start <= name_end && ni < 31) {
-            e->name[ni++] = *name_start++;
-        }
-        e->name[ni] = '\0';
-        if (*p == ')') p++;
-        while (*p == ' ') p++;
-    }
-
-    e->state = *p ? *p : '?';
-    if (*p) p++;
-    while (*p == ' ') p++;
-
-    e->ppid = 0;
-    sign = 1;
-    if (*p == '-') {
-        sign = -1;
-        p++;
-    }
-    while (*p >= '0' && *p <= '9') {
-        e->ppid = e->ppid * 10 + (*p - '0');
-        p++;
-    }
-    e->ppid *= sign;
-
-    field = 4;
-    while (*p && field < 22) {
-        while (*p == ' ') p++;
-        while (*p && *p != ' ') p++;
-        field++;
-    }
-    while (*p == ' ') p++;
-
-    e->vsize = 0;
-    while (*p >= '0' && *p <= '9') {
-        e->vsize = e->vsize * 10 + (*p - '0');
-        p++;
+    if (!list) return 1;
+    found = 0;
+    for (;;) {
+        errno = 0;
+        value = strtol(list, &end, 10);
+        if (end == list || errno || value < INT_MIN || value > INT_MAX) return -1;
+        if (value == pid) found = 1;
+        if (!*end) return found;
+        if (*end != ',') return -1;
+        list = end + 1;
     }
 }
 
 int cmd_ps(int argc, char **argv) {
-    int i;
-    int fd;
-    char name[64];
-    unsigned int type;
-    unsigned int idx;
-    char path[128];
-    char statbuf[PS_BUFSZ];
-    struct ps_entry *entries;
-    struct ps_entry *new_entries;
-    int count;
-    int capacity;
-    int show_all;
-    int is_pid;
-    const char *np;
-    int rc;
+    static const struct option options[] = {
+        {"all", no_argument, NULL, 'A'},
+        {"pid", required_argument, NULL, 'p'},
+        {"ppid", required_argument, NULL, 'P'},
+        {"command", required_argument, NULL, 'C'},
+        {"no-headers", no_argument, NULL, 'H'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    DIR *dir;
+    struct dirent *entry;
+    FILE *file;
+    char *path, *line, *name, *end, *p, state;
+    const char *pids, *parents, *command;
+    size_t cap;
+    long pid, ppid;
+    unsigned long vsz, rss;
+    int opt, headers, full, rc, field, found;
 
-    show_all = 0;
-    entries = NULL;
-    capacity = 0;
-    rc = 0;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: ps [-a]");
-            puts("List running processes.");
-            puts("  -a  show all processes");
+    pids = parents = command = NULL;
+    headers = 1;
+    full = rc = found = 0;
+    while ((opt = getopt_long(argc, argv, "aeAfp:P:C:Hh", options, NULL)) != -1) {
+        if (opt == 'a' || opt == 'e' || opt == 'A') pids = parents = command = NULL;
+        else if (opt == 'p') pids = optarg;
+        else if (opt == 'P') parents = optarg;
+        else if (opt == 'C') command = optarg;
+        else if (opt == 'H') headers = 0;
+        else if (opt == 'f') full = 1;
+        else if (opt == 'h') {
+            puts("Usage: ps [OPTIONS] [PIDLIST]\n"
+                 "List running processes. Supply comma-separated IDs to filter the list.\n"
+                 "\n"
+                 "  -a, -e, -A, --all   Clear earlier filters and show all processes\n"
+                 "  -p, --pid LIST      Select process IDs\n"
+                 "  -P, --ppid LIST     Select parent process IDs\n"
+                 "  -C, --command NAME  Match an exact command name\n"
+                 "  -f                  Include resident memory in KiB\n"
+                 "  -H, --no-headers    Omit column headings\n"
+                 "  -h, --help          Show this help\n"
+                 "\n"
+                 "PIDLIST is shorthand for -p LIST. A process must match all active filters.\n"
+                 "Examples\n"
+                 "  ps -f 1,2\n"
+                 "  ps -P 1 -C sh");
             return 0;
-        }
-        if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "-e") == 0) {
-            show_all = 1;
-        }
+        } else return 1;
     }
-
-    fd = vfs_open("/proc", O_RDONLY);
-    if (fd < 0) {
-        fprintf(stderr, "ps: cannot open /proc\n");
+    if (!pids && optind < argc) pids = argv[optind++];
+    if (optind < argc || matches(pids, 0) < 0 || matches(parents, 0) < 0) {
+        fprintf(stderr, "ps: invalid process list\n");
         return 1;
     }
-
-    count = 0;
-    idx = 0;
-    while (vfs_readdir(fd, name, &type, idx) >= 0) {
-        is_pid = 1;
-        np = name;
-        if (*np == '\0') is_pid = 0;
-        if (*np == '-') np++;
-        if (*np == '\0') is_pid = 0;
-        while (*np) {
-            if (*np < '0' || *np > '9') {
-                is_pid = 0;
-                break;
-            }
-            np++;
-        }
-
-        if (is_pid) {
-            snprintf(path, sizeof(path), "/proc/%s/stat", name);
-            if (ps_read_file(path, statbuf, PS_BUFSZ) > 0) {
-                if (count >= capacity) {
-                    capacity = capacity ? capacity * 2 : 32;
-                    new_entries = (struct ps_entry *)realloc(entries, (size_t)capacity * sizeof(struct ps_entry));
-                    if (!new_entries) {
-                        fprintf(stderr, "ps: out of memory\n");
-                        rc = 1;
-                        break;
-                    }
-                    entries = new_entries;
-                }
-                memset(&entries[count], 0, sizeof(entries[count]));
-                ps_parse_stat(statbuf, &entries[count]);
-                count++;
-            }
-        }
-        idx++;
+    dir = opendir("/proc");
+    if (!dir) {
+        perror("ps: /proc");
+        return 1;
     }
-    vfs_close_fd(fd);
-
-    printf("  PID  PPID ST  VSZ COMMAND\n");
-    for (i = 0; i < count; i++) {
-        printf("%5d %5d  %c %4lu %s\n",
-            entries[i].pid,
-            entries[i].ppid,
-            entries[i].state,
-            entries[i].vsize / 1024,
-            entries[i].name);
+    if (headers) printf("  PID  PPID ST  VSZ %sCOMMAND\n", full ? "  RSS " : "");
+    line = NULL;
+    cap = 0;
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry) {
+            if (errno) rc = 1;
+            break;
+        }
+        pid = strtol(entry->d_name, &end, 10);
+        if (end == entry->d_name || *end || !matches(pids, pid)) continue;
+        if (asprintf(&path, "/proc/%s/stat", entry->d_name) < 0) {
+            rc = 1;
+            break;
+        }
+        file = fopen(path, "r");
+        free(path);
+        if (!file) continue;
+        if (getline(&line, &cap, file) < 0) {
+            fclose(file);
+            continue;
+        }
+        fclose(file);
+        name = strchr(line, '(');
+        end = strrchr(line, ')');
+        if (!name || !end || end <= name || end[1] != ' ' || !end[2]) continue;
+        *end = '\0';
+        name++;
+        if (command && strcmp(command, name)) continue;
+        state = end[2];
+        ppid = strtol(end + 3, &p, 10);
+        if (!matches(parents, ppid)) continue;
+        for (field = 5; field <= 22; field++) strtoul(p, &p, 10);
+        vsz = strtoul(p, &p, 10);
+        rss = strtoul(p, NULL, 10);
+        printf("%5ld %5ld  %c %4lu ", pid, ppid, state, vsz / 1024);
+        if (full) printf("%5lu ", rss * (unsigned long)sysconf(_SC_PAGESIZE) / 1024);
+        puts(name);
+        found = 1;
     }
-
-    (void)show_all;
-    free(entries);
-    return rc;
+    free(line);
+    closedir(dir);
+    return rc || !found;
 }

@@ -31,23 +31,36 @@ int cmd_su(int argc, char **argv) {
     const char *name, *cmd, *shell, *base;
     char *args[4];
     char *term;
-    int login, i;
+    int login, i, named, literal, error;
 
     name = "root";
     cmd = NULL;
-    login = 0;
+    login = named = literal = 0;
     for (i = 1; i < argc; i++) {
+        if (literal) {
+            if (named++) {
+                fprintf(stderr, "su: extra user operand\n");
+                return 1;
+            }
+            name = argv[i];
+            continue;
+        }
+        if (!strcmp(argv[i], "--")) {
+            literal = 1;
+            continue;
+        }
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: su [-] [-c COMMAND] [USER]");
-            puts("Run a shell as USER (default: root).");
-            puts("");
-            puts("  -, -l, --login  start a login shell with a fresh environment");
-            puts("  -c COMMAND      run COMMAND with the user's shell");
+            puts("Usage: su [OPTIONS] [USER]\n"
+                 "Run a shell as USER (default root).\n"
+                 "\n"
+                 "  -, -l, --login         Start a login shell with a fresh environment\n"
+                 "  -c, --command COMMAND  Run COMMAND with the user's shell\n"
+                 "  -h, --help             Show this help");
             return 0;
         }
         if (strcmp(argv[i], "-") == 0 || strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--login") == 0) {
             login = 1;
-        } else if (strcmp(argv[i], "-c") == 0) {
+        } else if (!strcmp(argv[i], "-c") || !strcmp(argv[i], "--command")) {
             if (++i >= argc) {
                 fprintf(stderr, "su: option requires an argument -- 'c'\n");
                 return 1;
@@ -55,6 +68,9 @@ int cmd_su(int argc, char **argv) {
             cmd = argv[i];
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "su: invalid option '%s'\n", argv[i]);
+            return 1;
+        } else if (named++) {
+            fprintf(stderr, "su: extra user operand\n");
             return 1;
         } else {
             name = argv[i];
@@ -108,6 +124,8 @@ int cmd_su(int argc, char **argv) {
     }
     args[i] = NULL;
     execv(shell, args);
-    fprintf(stderr, "su: cannot run %s: %s\n", shell, strerror(errno));
-    return errno == ENOENT ? 127 : 126;
+    error = errno;
+    if (args[0] != base) free(args[0]);
+    fprintf(stderr, "su: cannot run %s: %s\n", shell, strerror(error));
+    return error == ENOENT ? 127 : 126;
 }

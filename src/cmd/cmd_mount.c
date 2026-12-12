@@ -1,106 +1,86 @@
+#include <stdlib.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <string.h>
-#include <lebirun.h>
 #include <lebirun/syscall.h>
 #include "cu.h"
 
-static void print_mount_usage(void)
-{
-    printf("Usage: mount [-t fstype] [-o ro|rw] <device> <mountpoint>\n");
-    printf("       mount\n");
-    printf("\n");
-    printf("With no arguments, list all mounted filesystems.\n");
-    printf("\n");
-    printf("Options:\n");
-    printf("  -t <type>    Specify the filesystem type\n");
-    printf("  -o ro|rw     Mount read-only or read-write\n");
-}
-
 int cmd_mount(int argc, char **argv) {
-    const char *source;
-    const char *target;
-    const char *fstype;
-    const char *opts;
+    static const struct option options[] = {
+        {"types", required_argument, NULL, 't'},
+        {"options", required_argument, NULL, 'o'},
+        {"read-only", no_argument, NULL, 'r'},
+        {"read-write", no_argument, NULL, 'w'},
+        {"verbose", no_argument, NULL, 'v'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    char *source, *target;
+    const char *type;
+    char *item, *save;
     unsigned long flags;
-    int i;
-    int ret;
-    char abs_source[256];
-    char abs_target[256];
+    int opt, verbose, ret;
 
-    source = NULL;
-    target = NULL;
-    fstype = NULL;
-    opts = NULL;
-    flags = 0;
-
-    if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
-        print_mount_usage();
-        return 0;
-    }
-
-    if (argc < 2) {
-        vfs_mounts();
-        return 0;
-    }
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-t") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "mount: -t requires an argument\n");
+    if (argc == 1) return vfs_mounts() < 0;
+    type = "auto";
+    flags = verbose = 0;
+    while ((opt = getopt_long(argc, argv, "t:o:rwvh", options, NULL)) != -1) {
+        if (opt == 't') type = optarg;
+        else if (opt == 'r') flags |= LEB_MS_RDONLY;
+        else if (opt == 'w') flags &= ~LEB_MS_RDONLY;
+        else if (opt == 'v') verbose = 1;
+        else if (opt == 'o') {
+            item = strtok_r(optarg, ",", &save);
+            if (!item) {
+                fprintf(stderr, "mount: empty options\n");
                 return 1;
             }
-            fstype = argv[++i];
-        } else if (strcmp(argv[i], "-o") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "mount: -o requires an argument\n");
-                return 1;
+            while (item) {
+                if (!strcmp(item, "ro")) flags |= LEB_MS_RDONLY;
+                else if (!strcmp(item, "rw")) flags &= ~LEB_MS_RDONLY;
+                else if (strcmp(item, "defaults")) {
+                    fprintf(stderr, "mount: unsupported option '%s'\n", item);
+                    return 1;
+                }
+                item = strtok_r(NULL, ",", &save);
             }
-            opts = argv[++i];
-        } else if (!source) {
-            source = argv[i];
-        } else if (!target) {
-            target = argv[i];
-        } else {
-            fprintf(stderr, "mount: too many arguments\n");
-            return 1;
-        }
+        } else if (opt == 'h') {
+            puts("Usage: mount\n"
+                 "       mount [OPTIONS] DEVICE DIRECTORY\n"
+                 "List mounts with no arguments, or mount DEVICE at DIRECTORY.\n"
+                 "\n"
+                 "  -t, --types TYPE    Select the filesystem type (default auto)\n"
+                 "  -o, --options LIST  Use a comma-separated list of options\n"
+                 "  -r, --read-only     Mount read-only\n"
+                 "  -w, --read-write    Mount read-write\n"
+                 "  -v, --verbose       Show mounted paths\n"
+                 "  -h, --help          Show this help\n"
+                 "\n"
+                 "The only options accepted by -o are ro (read-only), rw (read-write)\n"
+                 "and defaults (leave the current settings unchanged).\n"
+                 "The last ro, rw, -r or -w takes precedence.\n"
+                 "\n"
+                 "Example: mount -o ro /dev/sda1 /mnt");
+            return 0;
+        } else return 1;
     }
-
+    if (argc - optind != 2 || !*type) {
+        fprintf(stderr, "Usage: mount [OPTIONS] DEVICE DIRECTORY\nTry 'mount --help' for options.\n");
+        return 1;
+    }
+    source = cu_path_abs(argv[optind]);
+    target = cu_path_abs(argv[optind + 1]);
     if (!source || !target) {
-        fprintf(stderr, "Usage: mount [-t fstype] [-o ro|rw] <device> <mountpoint>\n");
+        free(source);
+        free(target);
+        fprintf(stderr, "mount: invalid device or mountpoint\n");
         return 1;
     }
-
-    if (!fstype) {
-        fprintf(stderr, "mount: filesystem type required (-t)\n");
-        return 1;
-    }
-
-    if (cu_path_abs(source, abs_source, sizeof(abs_source)) != 0) {
-        fprintf(stderr, "mount: invalid source path\n");
-        return 1;
-    }
-
-    if (cu_path_abs(target, abs_target, sizeof(abs_target)) != 0) {
-        fprintf(stderr, "mount: invalid target path\n");
-        return 1;
-    }
-
-    if (opts) {
-        if (strcmp(opts, "ro") == 0)
-            flags |= LEB_MS_RDONLY;
-    }
-
-    ret = (int)leb_syscall4(LEB_SYSCALL_VFS_MOUNT,
-                            (long)abs_source, (long)abs_target, (long)fstype, (long)flags);
+    ret = leb_syscall6(LEB_SYSCALL_VFS_MOUNT, (long)source, (long)target, (long)type, flags, 0, 0);
     if (ret < 0) {
-        if (ret == -2)
-            fprintf(stderr, "mount: %s: no such file or directory\n", abs_target);
-        else
-            fprintf(stderr, "mount: failed to mount %s on %s (%d)\n",
-                    abs_source, abs_target, ret);
-        return 1;
-    }
-
-    return 0;
+        fprintf(stderr, "mount: %s on %s: %s\n", source, target, strerror(-ret));
+    } else if (verbose) printf("mounted %s on %s\n", source, target);
+    free(source);
+    free(target);
+    return ret < 0;
 }

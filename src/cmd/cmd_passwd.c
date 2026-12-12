@@ -1,3 +1,5 @@
+#include <getopt.h>
+#include <crypt.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -8,7 +10,6 @@
 
 #define PASSWD_FILE  "/etc/passwd"
 #define SHADOW_FILE  "/etc/shadow"
-#define SHADOW_TMP   "/etc/shadow.tmp"
 #define MAX_LINE     512
 #define MAX_FIELD    256
 #define MAX_PASSWORD 256
@@ -20,17 +21,18 @@ static int pw_read_password(const char *prompt, char *buf, int max)
     struct termios new_t;
     int i;
     char c;
-    int r;
+    int r, overflow, terminal;
 
+    terminal = isatty(STDIN_FILENO);
+    if (terminal && tcgetattr(STDIN_FILENO, &old_t)) return -1;
+    if (terminal) {
+        new_t = old_t;
+        new_t.c_lflag &= ~(ECHO | ECHOE | ECHOK | ECHONL);
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &new_t)) return -1;
+    }
     write(1, prompt, strlen(prompt));
-
-    tcgetattr(0, &old_t);
-    new_t = old_t;
-    new_t.c_lflag &= ~(ECHO | ECHOE | ECHOK | ECHONL);
-    tcsetattr(0, TCSANOW, &new_t);
-
-    i = 0;
-    while (i < max - 1) {
+    i = overflow = 0;
+    for (;;) {
         r = read(0, &c, 1);
         if (r <= 0) break;
         if (c == '\n' || c == '\r') break;
@@ -38,13 +40,14 @@ static int pw_read_password(const char *prompt, char *buf, int max)
             if (i > 0) i--;
             continue;
         }
-        buf[i++] = c;
+        if (i < max - 1) buf[i++] = c;
+        else overflow = 1;
     }
     buf[i] = '\0';
 
-    tcsetattr(0, TCSANOW, &old_t);
+    if (terminal && tcsetattr(STDIN_FILENO, TCSANOW, &old_t)) return -1;
     write(1, "\n", 1);
-    return i;
+    return overflow || r <= 0 ? -1 : i;
 }
 
 static int pw_parse_field(const char *line, int field_num, char *out, int out_max)
@@ -285,81 +288,6 @@ static int pw_lookup_shadow_hash(const char *username, char *hash_out, int hash_
     return -1;
 }
 
-static int pw_update_shadow(const char *username, const char *new_hash)
-{
-    int fd_in;
-    int fd_out;
-    char buf[MAX_LINE];
-    char field[MAX_FIELD];
-    char lines[16][MAX_LINE];
-    int line_count;
-    int pos;
-    int r;
-    char c;
-    char newline[MAX_LINE];
-    int nlen;
-    int found;
-    int i;
-
-    fd_in = open(SHADOW_FILE, O_RDONLY);
-    if (fd_in < 0) return -1;
-
-    line_count = 0;
-    found = 0;
-    pos = 0;
-    for (;;) {
-        r = read(fd_in, &c, 1);
-        if (r <= 0) {
-            if (pos > 0 && line_count < 16) {
-                buf[pos] = '\0';
-                if (pw_parse_field(buf, 0, field, sizeof(field)) == 0 &&
-                    strcmp(field, username) == 0) {
-                    nlen = snprintf(newline, sizeof(newline),
-                        "%s:%s:0:0:99999:7:::", username, new_hash);
-                    memcpy(lines[line_count], newline, nlen + 1);
-                    found = 1;
-                } else {
-                    memcpy(lines[line_count], buf, pos + 1);
-                }
-                line_count++;
-            }
-            break;
-        }
-        if (c == '\n') {
-            buf[pos] = '\0';
-            if (line_count < 16) {
-                if (pw_parse_field(buf, 0, field, sizeof(field)) == 0 &&
-                    strcmp(field, username) == 0) {
-                    nlen = snprintf(newline, sizeof(newline),
-                        "%s:%s:0:0:99999:7:::", username, new_hash);
-                    memcpy(lines[line_count], newline, nlen + 1);
-                    found = 1;
-                } else {
-                    memcpy(lines[line_count], buf, pos + 1);
-                }
-                line_count++;
-            }
-            pos = 0;
-        } else {
-            if (pos < MAX_LINE - 1) buf[pos++] = c;
-        }
-    }
-    close(fd_in);
-
-    if (!found) return -1;
-
-    fd_out = open(SHADOW_FILE, O_WRONLY | O_TRUNC);
-    if (fd_out < 0) return -1;
-
-    for (i = 0; i < line_count; i++) {
-        nlen = strlen(lines[i]);
-        write(fd_out, lines[i], nlen);
-        write(fd_out, "\n", 1);
-    }
-    close(fd_out);
-    return 0;
-}
-
 int cmd_passwd(int argc, char **argv)
 {
     char *target_user;
@@ -371,21 +299,33 @@ int cmd_passwd(int argc, char **argv)
     char salt[4 + SALT_LEN + 1];
     char *hashed;
     char my_name[MAX_FIELD];
-    int target_uid;
+    int target_uid, status, opt;
+    static const struct option options[] = {
+        {"status", no_argument, NULL, 'S'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
 
     target_user = NULL;
     my_uid = getuid();
 
-    if (argc >= 2) {
-        if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
-            puts("Usage: passwd [USERNAME]");
-            puts("Change user password.");
-            puts("Only root can change other users' passwords.");
+    status = 0;
+    while ((opt = getopt_long(argc, argv, "Sh", options, NULL)) != -1) {
+        if (opt == 'S') status = 1;
+        else if (opt == 'h') {
+            puts("Usage: passwd [OPTIONS] [USER]\n"
+                 "Change the password for USER or the current user.\n"
+                 "\n"
+                 "  -S, --status  Show whether the password is locked, empty or set\n"
+                 "  -h, --help    Show this help");
             return 0;
-        }
-        target_user = argv[1];
+        } else return 1;
     }
-
+    if (argc - optind > 1) {
+        fprintf(stderr, "passwd: expected at most one user\n");
+        return 1;
+    }
+    if (optind < argc) target_user = argv[optind];
     if (!target_user) {
         if (pw_lookup_name_by_uid(my_uid, my_name, sizeof(my_name)) == 0) {
             target_user = my_name;
@@ -407,8 +347,22 @@ int cmd_passwd(int argc, char **argv)
         return 1;
     }
 
+    if (status) {
+        if (pw_lookup_shadow_hash(target_user, stored_hash, sizeof(stored_hash)) < 0) {
+            fprintf(stderr, "passwd: status unavailable\n");
+            return 1;
+        }
+        printf("%s %s\n", target_user, !stored_hash[0] ? "empty" :
+               stored_hash[0] == '!' || stored_hash[0] == '*' ? "locked" : "set");
+        explicit_bzero(stored_hash, sizeof(stored_hash));
+        return 0;
+    }
     if (my_uid != 0) {
-        pw_read_password("Current password: ", current_pw, sizeof(current_pw));
+        if (pw_read_password("Current password: ", current_pw, sizeof(current_pw)) < 0) {
+            explicit_bzero(current_pw, sizeof(current_pw));
+            fprintf(stderr, "passwd: could not read current password\n");
+            return 1;
+        }
         if (pw_lookup_shadow_hash(target_user, stored_hash, sizeof(stored_hash)) < 0) {
             fprintf(stderr, "passwd: cannot read shadow entry\n");
             memset(current_pw, 0, sizeof(current_pw));
@@ -425,8 +379,13 @@ int cmd_passwd(int argc, char **argv)
         memset(stored_hash, 0, sizeof(stored_hash));
     }
 
-    pw_read_password("New password: ", new_pw, sizeof(new_pw));
-    pw_read_password("Retype new password: ", confirm_pw, sizeof(confirm_pw));
+    if (pw_read_password("New password: ", new_pw, sizeof(new_pw)) < 0 ||
+        pw_read_password("Retype new password: ", confirm_pw, sizeof(confirm_pw)) < 0) {
+        explicit_bzero(new_pw, sizeof(new_pw));
+        explicit_bzero(confirm_pw, sizeof(confirm_pw));
+        fprintf(stderr, "passwd: incomplete or oversized password input\n");
+        return 1;
+    }
 
     if (strcmp(new_pw, confirm_pw) != 0) {
         fprintf(stderr, "passwd: passwords do not match\n");
@@ -455,7 +414,7 @@ int cmd_passwd(int argc, char **argv)
         return 1;
     }
 
-    if (pw_update_shadow(target_user, hashed) < 0) {
+    if (cu_update_record(SHADOW_FILE, target_user, hashed) != 1) {
         fprintf(stderr, "passwd: failed to update shadow file\n");
         return 1;
     }

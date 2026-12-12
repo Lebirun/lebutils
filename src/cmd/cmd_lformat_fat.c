@@ -1,3 +1,4 @@
+#include "format_options.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,18 +111,10 @@ int cmd_lformat_fat(int argc, char **argv) {
     int fd;
     int rfd;
     int is_fat32;
-    int i;
+    int dry, status;
 
-    if (argc < 2) {
-        printf("Usage: lformat.fat <device> [-L label]\n");
-        return 1;
-    }
-    devpath = argv[1];
-    for (i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "-L") == 0 && i + 1 < argc) {
-            label = argv[++i];
-        }
-    }
+    status = format_options(argc, argv, 11, &devpath, &label, &dry);
+    if (status || !devpath) return status;
 
     rfd = vfs_open(devpath, 0);
     if (rfd < 0) {
@@ -171,6 +164,11 @@ int cmd_lformat_fat(int argc, char **argv) {
         return 1;
     }
 
+    if (dry) {
+        printf("fat on %s, %llu bytes, label '%s', %llu clusters (dry run)\n",
+               devpath, (unsigned long long)dev_size, label, (unsigned long long)clusters);
+        return 0;
+    }
     fd = vfs_open(devpath, 2);
     if (fd < 0) {
         printf("lformat.fat: cannot open %s for writing\n", devpath);

@@ -1,3 +1,6 @@
+#include <arpa/inet.h>
+#include <limits.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -5,87 +8,62 @@
 #include <lebirun/syscall.h>
 #include "cu.h"
 
-static unsigned int ping_parse_ip(const char *s) {
-    unsigned int a;
-    unsigned int b;
-    unsigned int c;
-    unsigned int d;
-    int i;
-    int octet;
-    int dots;
-
-    a = 0;
-    b = 0;
-    c = 0;
-    d = 0;
-    octet = 0;
-    dots = 0;
-
-    for (i = 0; s[i]; i++) {
-        if (s[i] >= '0' && s[i] <= '9') {
-            octet = octet * 10 + (s[i] - '0');
-        } else if (s[i] == '.') {
-            if (dots == 0) a = octet;
-            else if (dots == 1) b = octet;
-            else if (dots == 2) c = octet;
-            octet = 0;
-            dots++;
-        } else {
-            return 0;
-        }
-    }
-    if (dots != 3) return 0;
-    d = octet;
-    if (a > 255 || b > 255 || c > 255 || d > 255) return 0;
-    return (a << 24) | (b << 16) | (c << 8) | d;
-}
-
 int cmd_ping(int argc, char **argv) {
-    int count;
-    int i;
-    int timeout;
+    static const struct option options[] = {
+        {"count", required_argument, NULL, 'c'},
+        {"timeout", required_argument, NULL, 'W'},
+        {"quiet", no_argument, NULL, 'q'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    int count, i, timeout, ret, sent, received, quiet, opt, low, high;
+    unsigned long long sum;
+    struct in_addr addr;
     unsigned int ip;
     const char *target;
-    int ret;
-    int sent;
-    int received;
+    char *end;
+    long value;
 
     count = 4;
     timeout = 3000;
-    target = NULL;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            puts("Usage: ping [-c COUNT] [-W TIMEOUT] <ip>");
-            puts("Send ICMP echo requests.");
-            puts("  -c COUNT   number of pings (default 4)");
-            puts("  -W TIMEOUT timeout in seconds (default 3)");
+    quiet = sum = high = 0;
+    low = INT_MAX;
+    while ((opt = getopt_long(argc, argv, "c:W:qh", options, NULL)) != -1) {
+        if (opt == 'q') quiet = 1;
+        else if (opt == 'c' || opt == 'W') {
+            value = strtol(optarg, &end, 10);
+            if (*end || value <= 0 || value > INT_MAX / (opt == 'W' ? 1000 : 1)) {
+                fprintf(stderr, "ping: -%c requires a positive integer, got '%s'\n", opt, optarg);
+                return 1;
+            }
+            if (opt == 'c') count = value;
+            else timeout = value * 1000;
+        } else if (opt == 'h') {
+            puts("Usage: ping [OPTIONS] IPv4\n"
+                 "Send echo requests to a numeric IPv4 address and report round-trip times.\n"
+                 "\n"
+                 "  -c, --count COUNT      Send COUNT requests (default 4)\n"
+                 "  -W, --timeout SECONDS  Wait this long for each reply (default 3)\n"
+                 "  -q, --quiet            Print only the final statistics\n"
+                 "  -h, --help             Show this help\n"
+                 "\n"
+                 "Exit status: 0 if at least one reply arrives, 1 otherwise.\n"
+                 "Example: ping -c 2 -W 1 127.0.0.1");
             return 0;
-        }
-        if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
-            count = atoi(argv[++i]);
-            if (count <= 0) count = 4;
-        } else if (strcmp(argv[i], "-W") == 0 && i + 1 < argc) {
-            timeout = atoi(argv[++i]) * 1000;
-            if (timeout <= 0) timeout = 3000;
-        } else if (argv[i][0] != '-') {
-            target = argv[i];
-        }
+        } else return 1;
     }
-
-    if (!target) {
-        fprintf(stderr, "ping: missing target address\n");
+    if (argc - optind != 1) {
+        fprintf(stderr, "Usage: ping [OPTIONS] IPv4\nExample: ping -c 2 127.0.0.1\n"
+                        "Try 'ping --help' for available options.\n");
         return 1;
     }
-
-    ip = ping_parse_ip(target);
-    if (ip == 0) {
-        fprintf(stderr, "ping: invalid address '%s'\n", target);
+    if (inet_pton(AF_INET, argv[optind], &addr) != 1 || !addr.s_addr) {
+        fprintf(stderr, "ping: '%s' is not a usable numeric IPv4 address\n", argv[optind]);
         return 1;
     }
-
-    printf("PING %s: %d data bytes\n", target, 56);
-
+    target = argv[optind];
+    ip = ntohl(addr.s_addr);
+    if (!quiet) printf("PING %s\n", target);
     sent = 0;
     received = 0;
     for (i = 0; i < count; i++) {
@@ -93,17 +71,20 @@ int cmd_ping(int argc, char **argv) {
         ret = (int)leb_syscall3(LEB_SYSCALL_NET_PING_ONE, (long)ip, (long)(i + 1), (long)timeout);
         if (ret >= 0) {
             received++;
-            printf("Reply from %s: seq=%d time=%dms\n", target, i + 1, ret);
+            if (ret < low) low = ret;
+            if (ret > high) high = ret;
+            sum += ret;
+            if (!quiet) printf("Reply from %s: seq=%d time=%dms\n", target, i + 1, ret);
         } else {
             if (ret == -3) {
-                printf("Send failed for seq %d\n", i + 1);
+                if (!quiet) printf("Send failed for seq %d\n", i + 1);
             } else if (ret == -4) {
-                printf("No network interface for seq %d\n", i + 1);
+                if (!quiet) printf("No network interface for seq %d\n", i + 1);
             } else if (ret == -2) {
-                printf("Interrupted at seq %d\n", i + 1);
+                if (!quiet) printf("Interrupted at seq %d\n", i + 1);
                 break;
             } else {
-                printf("Request timeout for seq %d\n", i + 1);
+                if (!quiet) printf("Request timeout for seq %d\n", i + 1);
             }
         }
         if (i + 1 < count) {
@@ -113,7 +94,8 @@ int cmd_ping(int argc, char **argv) {
 
     printf("\n--- %s ping statistics ---\n", target);
     printf("%d packets transmitted, %d received, %d%% packet loss\n",
-        sent, received, sent > 0 ? ((sent - received) * 100 / sent) : 0);
+        sent, received, (int)((sent - received) * 100LL / sent));
 
+    if (received) printf("min/avg/max = %d/%.2f/%d ms\n", low, (double)sum / received, high);
     return (received > 0) ? 0 : 1;
 }

@@ -32,6 +32,7 @@ subcategory "Software" {
         item type=bool name="sort" default=enable id=sort alias="COMMAND_SORT" help="Enable the 'sort' command - sorts lines of text"
         item type=bool name="tr" default=enable id=tr alias="COMMAND_TR" help="Enable the 'tr' command - translates, squeezes or deletes characters"
         item type=bool name="wc" default=enable id=wc alias="COMMAND_WC" help="Enable the 'wc' command - counts lines, words and bytes"
+        item type=bool name="tee" default=enable id=tee alias="COMMAND_TEE" help="Enable the 'tee' command - copy input to files and stdout"
         item type=bool name="truncate" default=enable id=truncate alias="COMMAND_TRUNCATE" help="Enable the 'truncate' command - changes file sizes"
         item type=bool name="hostname" default=enable id=hostname alias="COMMAND_HOSTNAME" help="Enable the 'hostname' command - prints the system hostname"
         item type=bool name="whoami" default=enable id=whoami alias="COMMAND_WHOAMI" help="Enable the 'whoami' command - prints the current user name"

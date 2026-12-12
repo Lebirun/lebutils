@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include "cu.h"
 
+#define UNIT_BYTES 4
 #define UNIT_KB 0
 #define UNIT_MB 1
 #define UNIT_GB 2
@@ -24,9 +25,9 @@ static char *free_append(char *out, const char *text) {
     return out;
 }
 
-static char *free_append_uint(char *out, unsigned int value,
+static char *free_append_uint(char *out, unsigned long long value,
                               unsigned int width, int zero_pad) {
-    char digits[16];
+    char digits[21];
     unsigned int length;
     unsigned int padding;
 
@@ -48,6 +49,7 @@ static char *free_append_scaled(char *out, unsigned int value,
     unsigned int fraction;
     unsigned int scale;
 
+    if (!divisor) return free_append(free_append_uint(out, (unsigned long long)value * 1024, width, 0), suffix);
     integer = value / divisor;
     scale = decimals == 1 ? 10 : 100;
     fraction = (value % divisor) * scale / divisor;
@@ -77,7 +79,21 @@ static unsigned int free_read_value(const char *line) {
 
 int cmd_free(int argc, char **argv) {
     int unit_mode;
-    int show_help;
+    static const char help[] =
+        "Usage: free [OPTIONS]\n"
+        "Show physical memory from /proc/meminfo.\n"
+        "\n"
+        "  total     Physical memory reported by the kernel\n"
+        "  used      MemUsed, currently total minus free\n"
+        "  all used  MemAllUsed, currently the same as used\n"
+        "  free      Memory in unallocated pages\n"
+        "\n"
+        "  -b, --bytes      Show bytes\n"
+        "  -k, --kibi       Show KiB (default)\n"
+        "  -m, -M, --mebi   Show MiB\n"
+        "  -g, -G, --gibi   Show GiB\n"
+        "  -h, --human      Choose units based on total memory\n"
+        "  -?, --help       Show this help\n";
     unsigned int mem_total;
     unsigned int mem_free;
     unsigned int mem_used;
@@ -96,62 +112,54 @@ int cmd_free(int argc, char **argv) {
     const char *prefix;
     const char *suffix;
     const char *last_suffix;
-    
+
     unit_mode = UNIT_KB;
-    show_help = 0;
     mem_total = 0;
     mem_free = 0;
     mem_used = 0;
     mem_all_used = 0;
-    
+
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0) {
-            show_help = 1;
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-?")) {
+            free_write_all(1, help, sizeof(help) - 1);
+            return 0;
         }
-        if (argv[i][0] == '-') {
+        if (!strcmp(argv[i], "--bytes")) unit_mode = UNIT_BYTES;
+        else if (!strcmp(argv[i], "--kibi")) unit_mode = UNIT_KB;
+        else if (!strcmp(argv[i], "--mebi")) unit_mode = UNIT_MB;
+        else if (!strcmp(argv[i], "--gibi")) unit_mode = UNIT_GB;
+        else if (!strcmp(argv[i], "--human")) unit_mode = UNIT_HUMAN;
+        else if (!strcmp(argv[i], "--") && i + 1 == argc) break;
+        else {
+            if (argv[i][0] != '-' || !argv[i][1]) goto invalid;
             for (p = argv[i] + 1; *p; p++) {
-                if (*p == 'h') unit_mode = UNIT_HUMAN;
-                else if (*p == 'M') unit_mode = UNIT_MB;
-                else if (*p == 'G') unit_mode = UNIT_GB;
-                else if (*p == '?') show_help = 1;
+                if (*p == 'b') unit_mode = UNIT_BYTES;
+                else if (*p == 'k') unit_mode = UNIT_KB;
+                else if (*p == 'h') unit_mode = UNIT_HUMAN;
+                else if (*p == 'm' || *p == 'M') unit_mode = UNIT_MB;
+                else if (*p == 'g' || *p == 'G') unit_mode = UNIT_GB;
+                else goto invalid;
             }
         }
     }
-    
-    if (show_help) {
-        free_write_all(1,
-            "Usage: free [OPTION]\n"
-            "Display memory usage statistics.\n\n"
-            "  -h         show sizes in human readable format\n"
-            "  -M         show sizes in MB\n"
-            "  -G         show sizes in GB\n"
-            "  --help     display this help\n",
-            sizeof("Usage: free [OPTION]\n"
-                   "Display memory usage statistics.\n\n"
-                   "  -h         show sizes in human readable format\n"
-                   "  -M         show sizes in MB\n"
-                   "  -G         show sizes in GB\n"
-                   "  --help     display this help\n") - 1);
-        return 0;
-    }
-    
+
     fd = vfs_open("/proc/meminfo", O_RDONLY);
     if (fd < 0) {
         free_write_all(2, "free: cannot open /proc/meminfo\n",
                        sizeof("free: cannot open /proc/meminfo\n") - 1);
         return 1;
     }
-    
+
     n = vfs_read_fd(fd, buf, sizeof(buf) - 1);
     vfs_close_fd(fd);
-    
+
     if (n < 0) {
         free_write_all(2, "free: cannot read /proc/meminfo\n",
                        sizeof("free: cannot read /proc/meminfo\n") - 1);
         return 1;
     }
     buf[n] = '\0';
-    
+
     line = buf;
     while (*line) {
         if (line[0] == 'M' && line[1] == 'e' && line[2] == 'm') {
@@ -161,16 +169,16 @@ int cmd_free(int argc, char **argv) {
             else if (line[3] == 'A' && line[4] == 'l')
                 mem_all_used = free_read_value(line);
         }
-        
+
         while (*line && *line != '\n') line++;
         if (*line == '\n') line++;
     }
-    
+
     if (mem_used == 0 && mem_all_used == 0) {
         mem_all_used = mem_total - mem_free;
         mem_used = mem_all_used;
     }
-    
+
     free_write_all(1, "                 total         used     all used         free\n",
                    sizeof("                 total         used     all used         free\n") - 1);
 
@@ -180,7 +188,13 @@ int cmd_free(int argc, char **argv) {
     prefix = "Mem:       ";
     suffix = " KB  ";
     last_suffix = " KB";
-    if (unit_mode == UNIT_MB ||
+    if (unit_mode == UNIT_BYTES) {
+        divisor = 0;
+        width = 10;
+        prefix = "Mem:      ";
+        suffix = " B ";
+        last_suffix = " B";
+    } else if (unit_mode == UNIT_MB ||
         (unit_mode == UNIT_HUMAN && mem_total < 1048576)) {
         divisor = 1024;
         width = 6;
@@ -206,6 +220,10 @@ int cmd_free(int argc, char **argv) {
                                  decimals, last_suffix);
     *out_end++ = '\n';
     free_write_all(1, out, (size_t)(out_end - out));
-    
+
     return 0;
+
+invalid:
+    free_write_all(2, help, sizeof(help) - 1);
+    return 1;
 }

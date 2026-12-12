@@ -1,3 +1,6 @@
+#include <getopt.h>
+#include <limits.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,13 +10,11 @@
 #include "cu.h"
 
 #define MAX_RESPONSE_SIZE (64 * 1024)
-#define MAX_POST_BODY     (64 * 1024)
 #define MAX_HEADERS_SIZE  4096
 
 typedef struct {
     const char *url;
-    uint8_t *buffer;
-    uint64_t buffer_size;
+    uint64_t *out_buffer;
     uint64_t *out_size;
     int *status_code;
     int max_redirects;
@@ -33,343 +34,175 @@ typedef struct {
     int *status_code;
 } __attribute__((packed)) http_post_req_t;
 
-static void print_usage(void) {
-    fprintf(stderr, "Usage: lneturl [options] <url>\n");
-    fprintf(stderr, "  -X <method>       HTTP method (GET or POST)\n");
-    fprintf(stderr, "  -d <data>         POST body data\n");
-    fprintf(stderr, "  -H <header>       Content-Type header value\n");
-    fprintf(stderr, "  -o <file>         Write output to file\n");
-    fprintf(stderr, "  -v                Verbose output\n");
-    fprintf(stderr, "  -s                Silent mode (no output except data)\n");
-    fprintf(stderr, "  -u <user:pass>    Basic authentication\n");
-    fprintf(stderr, "  -L [max]          Follow redirects (default: 5)\n");
-    fprintf(stderr, "  -I                Show response headers only\n");
-    fprintf(stderr, "  -A <agent>        Set User-Agent string\n");
-    fprintf(stderr, "  -p                Show progress bar\n");
-    fprintf(stderr, "  --help            Show this help\n");
-}
-
-static int b64_encode(const char *in, unsigned int in_len, char *out, unsigned int out_size) {    static const char tbl[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    unsigned int i;
-    unsigned int o;
-    unsigned int val;
-
-    o = 0;
-    for (i = 0; i < in_len; i += 3) {
-        val = ((unsigned char)in[i]) << 16;
-        if (i + 1 < in_len) val |= ((unsigned char)in[i + 1]) << 8;
-        if (i + 2 < in_len) val |= ((unsigned char)in[i + 2]);
-
-        if (o + 4 >= out_size) return -1;
-        out[o++] = tbl[(val >> 18) & 0x3F];
-        out[o++] = tbl[(val >> 12) & 0x3F];
-        out[o++] = (i + 1 < in_len) ? tbl[(val >> 6) & 0x3F] : '=';
-        out[o++] = (i + 2 < in_len) ? tbl[val & 0x3F] : '=';
-    }
-    out[o] = '\0';
-    return (int)o;
-}
-
-static void print_progress(uint32_t received, uint32_t total) {
-    int bar_width;
-    int filled;
-    int i;
-
-    bar_width = 40;
-    if (total > 0) {
-        filled = (int)((uint64_t)received * bar_width / total);
-        if (filled > bar_width) filled = bar_width;
-        fprintf(stderr, "\r[");
-        for (i = 0; i < bar_width; i++) {
-            if (i < filled)
-                fputc('#', stderr);
-            else
-                fputc('-', stderr);
-        }
-        fprintf(stderr, "] %u/%u bytes (%u%%)",
-                received, total,
-                (unsigned int)((uint64_t)received * 100 / total));
-    } else {
-        fprintf(stderr, "\r%u bytes received", received);
-    }
-}
-
-static int do_get(const char *url, uint8_t *buf, uint64_t bufsz,
-                  uint64_t *got, int *status, int max_redirects,
-                  uint8_t *hdr_buf, uint64_t hdr_buf_sz, uint64_t *hdr_len) {
-    http_get_req_t req;
-    int ret;
-
-    req.url = url;
-    req.buffer = buf;
-    req.buffer_size = bufsz;
-    req.out_size = got;
-    req.status_code = status;
-    req.max_redirects = max_redirects;
-    req.headers_buf = hdr_buf;
-    req.headers_buf_size = hdr_buf_sz;
-    req.out_headers_len = hdr_len;
-    ret = (int)leb_syscall1(LEB_SYSCALL_NET_HTTP_GET, (long)&req);
-    return ret;
-}
-
-static int do_post(const char *url, const char *ct,
-                   const uint8_t *body, uint64_t body_len,
-                   uint8_t *buf, uint64_t bufsz,
-                   uint64_t *got, int *status) {
-    http_post_req_t req;
-    int ret;
-
-    req.url = url;
-    req.content_type = ct;
-    req.post_body = body;
-    req.post_body_len = body_len;
-    req.buffer = buf;
-    req.buffer_size = bufsz;
-    req.out_size = got;
-    req.status_code = status;
-    ret = (int)leb_syscall1(LEB_SYSCALL_NET_HTTP_POST, (long)&req);
-    return ret;
-}
-
 int cmd_lneturl(int argc, char **argv) {
-    const char *url;
-    const char *method;
-    const char *postdata;
-    const char *content_type;
-    const char *outfile;
-    const char *auth;
-    const char *user_agent;
-    int verbose;
-    int silent;
-    int show_headers;
-    int show_progress;
-    int max_redirects;
-    int i;
-    uint8_t *resp_buf;
-    uint8_t *hdr_buf;
-    uint64_t downloaded;
-    uint64_t hdr_len;
-    int status_code;
-    int ret;
-    char auth_hdr[256];
-    char b64[192];
-    char full_url[768];
-    unsigned int ulen;
-    unsigned int url_len;
-    unsigned int hdr_offset;
-    int fd;
+    static const struct option options[] = {
+        {"request", required_argument, NULL, 'X'},
+        {"data", required_argument, NULL, 'd'},
+        {"content-type", required_argument, NULL, 'H'},
+        {"output", required_argument, NULL, 'o'},
+        {"verbose", no_argument, NULL, 'v'},
+        {"silent", no_argument, NULL, 's'},
+        {"head", no_argument, NULL, 'I'},
+        {"include", no_argument, NULL, 'i'},
+        {"fail", no_argument, NULL, 'f'},
+        {"location", no_argument, NULL, 'L'},
+        {"max-redirs", required_argument, NULL, 'r'},
+        {"progress", no_argument, NULL, 'p'},
+        {"help", no_argument, NULL, 'h'},
+        {0}
+    };
+    http_get_req_t get = {0};
+    http_post_req_t post = {0};
+    const char *url, *body, *method, *type, *output;
+    int opt, status, verbose, silent, headers, progress, fail, redirects, result, rc;
+    uint64_t size, address, header_size;
+    uint8_t *data, *header;
+    FILE *out, *file;
+    char *end;
+    long limit;
 
-    url = NULL;
-    method = "GET";
-    postdata = NULL;
-    content_type = NULL;
-    outfile = NULL;
-    auth = NULL;
-    user_agent = NULL;
-    verbose = 0;
-    silent = 0;
-    show_headers = 0;
-    show_progress = 0;
-    max_redirects = 5;
-
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            print_usage();
+    body = type = output = method = NULL;
+    verbose = silent = headers = progress = fail = status = 0;
+    redirects = 5;
+    while ((opt = getopt_long(argc, argv, "X:d:H:o:vsIifLpr:h", options, NULL)) != -1) {
+        if (opt == 'X') method = optarg;
+        else if (opt == 'd') body = optarg;
+        else if (opt == 'H') type = optarg;
+        else if (opt == 'o') output = optarg;
+        else if (opt == 'v') verbose = 1;
+        else if (opt == 's') silent = 1;
+        else if (opt == 'I' || opt == 'i') headers = opt;
+        else if (opt == 'p') progress = 1;
+        else if (opt == 'f') fail = 1;
+        else if (opt == 'L' || opt == 'r') {
+            if (opt == 'L') {
+                if (optind >= argc || !*argv[optind] || argv[optind][strspn(argv[optind], "0123456789")]) continue;
+                optarg = argv[optind++];
+            }
+            limit = strtol(optarg, &end, 10);
+            if (!*optarg || *end || limit < 0 || limit > INT_MAX) {
+                fprintf(stderr, "lneturl: invalid redirect count '%s' (expected 0 or more)\n", optarg);
+                return 1;
+            }
+            redirects = limit;
+        } else if (opt == 'h') {
+            puts("Usage: lneturl [OPTIONS] URL\n"
+                 "Send an HTTP request and write the response body to standard output.\n"
+                 "\n"
+                 "Request\n"
+                 "  -X, --request METHOD     Use GET (default) or POST\n"
+                 "  -d, --data DATA          Select POST and send DATA as the request body\n"
+                 "  -H, --content-type TYPE  POST content type (default: URL-encoded form)\n"
+                 "  -L, --location [N]       Follow up to N GET redirects (default 5)\n"
+                 "  -r, --max-redirs N       Set the GET redirect limit (0 disables redirects)\n"
+                 "\n"
+                 "Output\n"
+                 "  -o, --output FILE        Write to FILE (- for standard output)\n"
+                 "  -i, --include            Include GET response headers before the body\n"
+                 "  -I, --head               Send GET and print only the response headers\n"
+                 "  -f, --fail               Fail without writing output for HTTP status >= 400\n"
+                 "  -s, --silent             Suppress transfer messages and errors\n"
+                 "  -v, --verbose            Show method, HTTP status and bytes received\n"
+                 "  -p, --progress           Report bytes received when the transfer finishes\n"
+                 "  -h, --help               Show this help\n"
+                 "\n"
+                 "Examples\n"
+                 "  lneturl -f -o page.html http://example.com/\n"
+                 "  lneturl -d 'name=Leb' http://localhost:8080/form");
             return 0;
-        } else if (strcmp(argv[i], "-X") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "lneturl: -X requires an argument\n");
-                return 1;
-            }
-            method = argv[++i];
-        } else if (strcmp(argv[i], "-d") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "lneturl: -d requires an argument\n");
-                return 1;
-            }
-            postdata = argv[++i];
-            method = "POST";
-        } else if (strcmp(argv[i], "-H") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "lneturl: -H requires an argument\n");
-                return 1;
-            }
-            content_type = argv[++i];
-        } else if (strcmp(argv[i], "-o") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "lneturl: -o requires an argument\n");
-                return 1;
-            }
-            outfile = argv[++i];
-        } else if (strcmp(argv[i], "-v") == 0) {
-            verbose = 1;
-        } else if (strcmp(argv[i], "-s") == 0) {
-            silent = 1;
-        } else if (strcmp(argv[i], "-I") == 0) {
-            show_headers = 1;
-        } else if (strcmp(argv[i], "-p") == 0) {
-            show_progress = 1;
-        } else if (strcmp(argv[i], "-L") == 0) {
-            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') {
-                max_redirects = 0;
-                {
-                    const char *p = argv[++i];
-                    while (*p >= '0' && *p <= '9') {
-                        max_redirects = max_redirects * 10 + (*p - '0');
-                        p++;
-                    }
-                }
-            } else {
-                max_redirects = 5;
-            }
-        } else if (strcmp(argv[i], "-A") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "lneturl: -A requires an argument\n");
-                return 1;
-            }
-            user_agent = argv[++i];
-        } else if (strcmp(argv[i], "-u") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "lneturl: -u requires an argument\n");
-                return 1;
-            }
-            auth = argv[++i];
-        } else if (argv[i][0] != '-') {
-            url = argv[i];
         } else {
-            fprintf(stderr, "lneturl: unknown option '%s'\n", argv[i]);
+            fprintf(stderr, "Try 'lneturl --help' for available options.\n");
             return 1;
         }
     }
-
-    if (!url) {
-        fprintf(stderr, "lneturl: no URL specified\n");
-        print_usage();
+    if (optind == argc || !*argv[optind]) {
+        fprintf(stderr, "lneturl: missing URL\n"
+                        "Usage: lneturl [OPTIONS] URL\n"
+                        "Example: lneturl http://example.com/\n"
+                        "Try 'lneturl --help' for available options.\n");
         return 1;
     }
-
-    if (auth) {
-        ulen = (unsigned int)strlen(auth);
-        if (b64_encode(auth, ulen, b64, sizeof(b64)) < 0) {
-            fprintf(stderr, "lneturl: auth string too long\n");
-            return 1;
-        }
-        hdr_offset = (unsigned int)strlen("Authorization: Basic ");
-        memcpy(auth_hdr, "Authorization: Basic ", hdr_offset);
-        memcpy(auth_hdr + hdr_offset, b64, strlen(b64) + 1);
-    }
-
-    (void)auth_hdr;
-    (void)full_url;
-    (void)user_agent;
-
-    if (verbose && !silent) {
-        fprintf(stderr, "> %s %s\n", method, url);
-        if (max_redirects > 0) {
-            fprintf(stderr, "> Follow redirects: up to %d\n", max_redirects);
-        }
-        if (postdata) {
-            fprintf(stderr, "> Content-Length: %u\n", (unsigned int)strlen(postdata));
-        }
-        if (content_type) {
-            fprintf(stderr, "> Content-Type: %s\n", content_type);
-        }
-        if (user_agent) {
-            fprintf(stderr, "> User-Agent: %s\n", user_agent);
-        }
-    }
-
-    resp_buf = (uint8_t *)malloc(MAX_RESPONSE_SIZE);
-    if (!resp_buf) {
-        fprintf(stderr, "lneturl: out of memory\n");
+    if (optind + 1 < argc) {
+        fprintf(stderr, "lneturl: unexpected argument '%s' (only one URL allowed)\n", argv[optind + 1]);
         return 1;
     }
-
-    hdr_buf = NULL;
-    if (show_headers || verbose) {
-        hdr_buf = (uint8_t *)malloc(MAX_HEADERS_SIZE);
+    url = argv[optind];
+    if (!method) method = body ? "POST" : "GET";
+    if (strcmp(method, "GET") && strcmp(method, "POST")) {
+        fprintf(stderr, "lneturl: unsupported method '%s' (use GET or POST)\n", method);
+        return 1;
     }
-
-    downloaded = 0;
-    status_code = 0;
-    hdr_len = 0;
-
-    if (strcmp(method, "POST") == 0) {
-        ret = do_post(url, content_type,
-                      postdata ? (const uint8_t *)postdata : NULL,
-                      postdata ? (uint64_t)strlen(postdata) : 0,
-                      resp_buf, MAX_RESPONSE_SIZE,
-                      &downloaded, &status_code);
-    } else if (strcmp(method, "GET") == 0) {
-        ret = do_get(url, resp_buf, MAX_RESPONSE_SIZE,
-                     &downloaded, &status_code, max_redirects,
-                     hdr_buf, hdr_buf ? MAX_HEADERS_SIZE : 0, &hdr_len);
+    if (!strcmp(method, "GET") && (body || type)) {
+        fprintf(stderr, "lneturl: -%c requires POST\n", body ? 'd' : 'H');
+        return 1;
+    }
+    if (!strcmp(method, "POST") && headers) {
+        fprintf(stderr, "lneturl: -%c requires GET\n", headers);
+        return 1;
+    }
+    rc = 1;
+    size = address = header_size = 0;
+    header = NULL;
+    if (!strcmp(method, "GET")) {
+        if (headers) {
+            header = malloc(MAX_HEADERS_SIZE);
+            if (!header) return 1;
+        }
+        get.url = url;
+        get.out_buffer = &address;
+        get.out_size = &size;
+        get.status_code = &status;
+        get.max_redirects = redirects;
+        get.headers_buf = header;
+        get.headers_buf_size = header ? MAX_HEADERS_SIZE : 0;
+        get.out_headers_len = &header_size;
+        result = leb_syscall1(LEB_SYSCALL_NET_HTTP_GET_ALLOC, (long)&get);
+        data = (uint8_t *)address;
     } else {
-        fprintf(stderr, "lneturl: unsupported method '%s'\n", method);
-        free(resp_buf);
-        if (hdr_buf) free(hdr_buf);
-        return 1;
+        data = malloc(MAX_RESPONSE_SIZE);
+        if (!data) return 1;
+        post.url = url;
+        post.content_type = type;
+        post.post_body = (const uint8_t *)body;
+        post.post_body_len = body ? strlen(body) : 0;
+        post.buffer = data;
+        post.buffer_size = MAX_RESPONSE_SIZE;
+        post.out_size = &size;
+        post.status_code = &status;
+        result = leb_syscall1(LEB_SYSCALL_NET_HTTP_POST, (long)&post);
+        if (size > MAX_RESPONSE_SIZE) result = -1;
     }
-
-    if (ret < 0) {
-        if (!silent)
-            fprintf(stderr, "lneturl: request failed\n");
-        free(resp_buf);
-        if (hdr_buf) free(hdr_buf);
-        return 1;
-    }
-
-    if (verbose && !silent) {
-        fprintf(stderr, "< HTTP status: %d\n", status_code);
-        fprintf(stderr, "< Received: %lu bytes\n", (unsigned long)downloaded);
-    }
-
-    if (show_headers && hdr_buf && hdr_len > 0) {
-        fwrite(hdr_buf, 1, hdr_len, stdout);
-        free(hdr_buf);
-        hdr_buf = NULL;
-        free(resp_buf);
-        return 0;
-    }
-    if (hdr_buf) {
-        free(hdr_buf);
-        hdr_buf = NULL;
-    }
-
-    if (show_progress) {
-        print_progress((uint32_t)downloaded, (uint32_t)downloaded);
-        fprintf(stderr, "\n");
-    }
-
-    if (outfile) {
-        fd = vfs_open(outfile, 0);
-        if (fd < 0) {
-            vfs_create(outfile, 0644);
-            fd = vfs_open(outfile, 0);
+    if (verbose && !silent && status) fprintf(stderr, "%s HTTP status %d\n", method, status);
+    if (result < 0 || (fail && status >= 400) || (headers && header_size >= MAX_HEADERS_SIZE)) {
+        if (!silent) {
+            if (headers && header_size >= MAX_HEADERS_SIZE)
+                fprintf(stderr, "lneturl: response headers too large\n");
+            else if (status)
+                fprintf(stderr, "lneturl: %s failed (HTTP %d)\n", method, status);
+            else
+                fprintf(stderr, "lneturl: %s failed before receiving an HTTP status\n", method);
         }
-        if (fd < 0) {
-            if (!silent)
-                fprintf(stderr, "lneturl: cannot open '%s'\n", outfile);
-            free(resp_buf);
-            return 1;
-        }
-        vfs_write_fd(fd, resp_buf, downloaded);
-        vfs_close_fd(fd);
-        if (verbose && !silent) {
-            fprintf(stderr, "Saved to %s\n", outfile);
-        }
-    } else if (!silent) {
-        url_len = downloaded;
-        if (url_len > 0) {
-            fwrite(resp_buf, 1, url_len, stdout);
-            if (resp_buf[url_len - 1] != '\n') {
-                putchar('\n');
-            }
+        goto done;
+    }
+    file = NULL;
+    if (output && strcmp(output, "-")) {
+        file = fopen(output, "wb");
+        if (!file) {
+            if (!silent) perror(output);
+            goto done;
         }
     }
-
-    free(resp_buf);
-    return 0;
+    out = file ? file : stdout;
+    rc = 0;
+    if (header && header_size && fwrite(header, 1, header_size, out) != header_size) rc = 1;
+    if (!rc && headers != 'I' && size && fwrite(data, 1, size, out) != size) rc = 1;
+    if (fflush(out) || ferror(out)) rc = 1;
+    if (file && fclose(file)) rc = 1;
+    if (!silent && rc) fprintf(stderr, "lneturl: write failed\n");
+    if (!silent && (progress || verbose)) fprintf(stderr, "%lu bytes received\n", (unsigned long)size);
+done:
+    if (address) munmap(data, size);
+    else free(data);
+    free(header);
+    return rc;
 }
