@@ -284,7 +284,6 @@ static void print_route_hint(void) {
     puts("  ipv67cli addpeer <peer-ipv4>:<peer-port>");
     puts("  ipv67cli addpeer [<peer-ipv6>]:<peer-port>");
     puts("  ipv67cli addpeer <domain>:<peer-port>");
-    puts("Then keep ipv67d running so it can probe the endpoint and learn its IPv67 address.");
 }
 
 static void show_usage(void) {
@@ -1625,7 +1624,6 @@ int cmd_ipv67cli(int argc, char **argv) {
                     return 1;
                 }
                 printf("Peer endpoint added: %s\n", endpoint_text);
-                puts("ipv67d will probe it and learn its IPv67 address when the remote node replies.");
                 return 0;
             }
         }
@@ -1653,7 +1651,6 @@ int cmd_ipv67cli(int argc, char **argv) {
             return 1;
         }
         printf("Peer endpoint added: %s\n", argv[2]);
-        puts("ipv67d will probe it and learn its IPv67 address when the remote node replies.");
         return 0;
     }
 
@@ -1672,7 +1669,7 @@ int cmd_ipv67cli(int argc, char **argv) {
                 return 1;
             }
             printf("Peer endpoint removed: %s\n", argv[2]);
-            puts("Restart ipv67d or run ipv67cli reset to reload runtime peers.");
+            puts("Run ipv67cli reset to reload runtime peers.");
             return 0;
         }
         ret = parse_ipv67_addr(argv[2], &addr);
@@ -2209,14 +2206,12 @@ int cmd_ipv67cli(int argc, char **argv) {
         puts("     On B: ipv67cli addpeer <C-ip>:6767");
         puts("     On C: ipv67cli addpeer <B-ip>:6767");
         puts("     Do not add A directly to C for this routed test.");
-        puts("  4. Run the daemon on every machine:");
-        puts("     ipv67d");
-        puts("  5. Inspect evidence:");
+        puts("  4. Inspect evidence:");
         puts("     ipv67cli peers");
         puts("     ipv67cli routes");
         puts("     ipv67cli asns");
         puts("     ipv67cli check");
-        puts("  6. Routed/NAT probes:");
+        puts("  5. Routed/NAT probes:");
         puts("     On A: ipv67cli trace <C-ipv67>");
         puts("     On A: ipv67cli ping <C-ipv67>");
         puts("     ipv67cli trace <remote-ipv67>");

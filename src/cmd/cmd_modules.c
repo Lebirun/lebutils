@@ -36,7 +36,7 @@ static int modules(int argc, char **argv, const char *cmd, int probe, int unload
                  "  -h, --help     Show this help");
             return 0;
         } else {
-            if (opt == 'r') fprintf(stderr, "%s: -r is only valid for modprobe\n", cmd);
+            if (opt == 'r') fprintf(stderr, "%s: unsupported option '-r'\n", cmd);
             return 1;
         }
     }

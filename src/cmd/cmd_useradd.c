@@ -130,7 +130,7 @@ int cmd_useradd(int argc, char **argv)
             else custom_gid = id;
         } else if (i == 'h') {
             puts("Usage: useradd [OPTIONS] USER\n"
-                 "Create a user account. Use passwd to avoid passing a password here.\n"
+                 "Create a user account. Omit -p to keep passwords off the command line.\n"
                  "\n"
                  "  -d, --home-dir DIR    Set the home directory (default /home/USER)\n"
                  "  -m, --create-home     Create the home directory (default)\n"

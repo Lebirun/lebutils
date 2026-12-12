@@ -715,7 +715,7 @@ int main(int argc, char **argv) {
         address_ready = 1;
         printf("ipv67d: address = %s\n", addr_buf);
     } else {
-        puts("ipv67d: no address set (use ipv67cli asn use)");
+        puts("ipv67d: no address set");
     }
 
     write_pid_file(pid_path);
