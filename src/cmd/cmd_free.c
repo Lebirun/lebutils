@@ -1,5 +1,5 @@
 #include <string.h>
-#include <fcntl.h>
+#include <sys/sysinfo.h>
 #include <unistd.h>
 #include "cu.h"
 
@@ -42,14 +42,14 @@ static char *free_append_uint(char *out, unsigned long long value,
     return out;
 }
 
-static char *free_append_scaled(char *out, unsigned int value,
+static char *free_append_scaled(char *out, unsigned long long value,
                                 unsigned int divisor, unsigned int width,
                                 unsigned int decimals, const char *suffix) {
-    unsigned int integer;
+    unsigned long long integer;
     unsigned int fraction;
     unsigned int scale;
 
-    if (!divisor) return free_append(free_append_uint(out, (unsigned long long)value * 1024, width, 0), suffix);
+    if (!divisor) return free_append(free_append_uint(out, value * 1024, width, 0), suffix);
     integer = value / divisor;
     scale = decimals == 1 ? 10 : 100;
     fraction = (value % divisor) * scale / divisor;
@@ -61,31 +61,15 @@ static char *free_append_scaled(char *out, unsigned int value,
     return free_append(out, suffix);
 }
 
-static unsigned int free_read_value(const char *line) {
-    const char *p;
-    unsigned int value;
-
-    p = line;
-    while (*p && *p != ':') p++;
-    if (*p) p++;
-    while (*p == ' ' || *p == '\t') p++;
-    value = 0;
-    while (*p >= '0' && *p <= '9') {
-        value = value * 10 + (unsigned int)(*p - '0');
-        p++;
-    }
-    return value;
-}
-
 int cmd_free(int argc, char **argv) {
     int unit_mode;
     static const char help[] =
         "Usage: free [OPTIONS]\n"
-        "Show physical memory from /proc/meminfo.\n"
+        "Show physical memory reported by the kernel.\n"
         "\n"
         "  total     Physical memory reported by the kernel\n"
-        "  used      MemUsed, currently total minus free\n"
-        "  all used  MemAllUsed, currently the same as used\n"
+        "  used      Total minus free\n"
+        "  all used  Same count as used\n"
         "  free      Memory in unallocated pages\n"
         "\n"
         "  -b, --bytes      Show bytes\n"
@@ -94,16 +78,12 @@ int cmd_free(int argc, char **argv) {
         "  -g, -G, --gibi   Show GiB\n"
         "  -h, --human      Choose units based on total memory\n"
         "  -?, --help       Show this help\n";
-    unsigned int mem_total;
-    unsigned int mem_free;
-    unsigned int mem_used;
-    unsigned int mem_all_used;
+    struct sysinfo info;
+    unsigned long long mem_total;
+    unsigned long long mem_free;
+    unsigned long long mem_used;
     int i;
     const char *p;
-    int fd;
-    char buf[512];
-    int n;
-    char *line;
     char out[256];
     char *out_end;
     unsigned int divisor;
@@ -114,10 +94,6 @@ int cmd_free(int argc, char **argv) {
     const char *last_suffix;
 
     unit_mode = UNIT_KB;
-    mem_total = 0;
-    mem_free = 0;
-    mem_used = 0;
-    mem_all_used = 0;
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-?")) {
@@ -143,41 +119,14 @@ int cmd_free(int argc, char **argv) {
         }
     }
 
-    fd = vfs_open("/proc/meminfo", O_RDONLY);
-    if (fd < 0) {
-        free_write_all(2, "free: cannot open /proc/meminfo\n",
-                       sizeof("free: cannot open /proc/meminfo\n") - 1);
+    if (sysinfo(&info) != 0) {
+        free_write_all(2, "free: cannot read memory counters\n",
+                       sizeof("free: cannot read memory counters\n") - 1);
         return 1;
     }
-
-    n = vfs_read_fd(fd, buf, sizeof(buf) - 1);
-    vfs_close_fd(fd);
-
-    if (n < 0) {
-        free_write_all(2, "free: cannot read /proc/meminfo\n",
-                       sizeof("free: cannot read /proc/meminfo\n") - 1);
-        return 1;
-    }
-    buf[n] = '\0';
-
-    line = buf;
-    while (*line) {
-        if (line[0] == 'M' && line[1] == 'e' && line[2] == 'm') {
-            if (line[3] == 'T') mem_total = free_read_value(line);
-            else if (line[3] == 'F') mem_free = free_read_value(line);
-            else if (line[3] == 'U') mem_used = free_read_value(line);
-            else if (line[3] == 'A' && line[4] == 'l')
-                mem_all_used = free_read_value(line);
-        }
-
-        while (*line && *line != '\n') line++;
-        if (*line == '\n') line++;
-    }
-
-    if (mem_used == 0 && mem_all_used == 0) {
-        mem_all_used = mem_total - mem_free;
-        mem_used = mem_all_used;
-    }
+    mem_total = (unsigned long long)info.totalram * info.mem_unit / 1024;
+    mem_free = (unsigned long long)info.freeram * info.mem_unit / 1024;
+    mem_used = mem_total > mem_free ? mem_total - mem_free : 0;
 
     free_write_all(1, "                 total         used     all used         free\n",
                    sizeof("                 total         used     all used         free\n") - 1);
@@ -214,7 +163,7 @@ int cmd_free(int argc, char **argv) {
                                  decimals, suffix);
     out_end = free_append_scaled(out_end, mem_used, divisor, width,
                                  decimals, suffix);
-    out_end = free_append_scaled(out_end, mem_all_used, divisor, width,
+    out_end = free_append_scaled(out_end, mem_used, divisor, width,
                                  decimals, suffix);
     out_end = free_append_scaled(out_end, mem_free, divisor, width,
                                  decimals, last_suffix);
