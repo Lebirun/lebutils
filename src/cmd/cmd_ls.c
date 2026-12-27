@@ -16,11 +16,19 @@
 
 typedef struct {
     char *name;
-    struct stat *st;
+    union {
+        struct stat *st;
+        mode_t mode;
+    } info;
 } ls_entry_t;
+
+_Static_assert(sizeof(ls_entry_t) == sizeof(char *) + sizeof(struct stat *),
+               "ls entries must fit two pointers");
 
 static int all, format, human, numeric, inode, classify, reverse, order, dirs, recursive;
 static int printed;
+static int color;
+static time_t listing_time;
 
 static void ls_human(char *buf, unsigned long long size) {
     const char *units = "KMGTPE";
@@ -73,17 +81,35 @@ static void ls_time(char *buf, size_t bufsz, time_t then, time_t now) {
 }
 
 static const char *ls_owner(uid_t uid, char *buf, size_t bufsz) {
+    static uid_t last_uid;
+    static const char *name;
+    static int cached;
     struct passwd *pw;
-    pw = getpwuid(uid);
-    if (pw && pw->pw_name) return pw->pw_name;
+
+    if (!cached || last_uid != uid) {
+        pw = getpwuid(uid);
+        name = pw ? pw->pw_name : NULL;
+        last_uid = uid;
+        cached = 1;
+    }
+    if (name) return name;
     snprintf(buf, bufsz, "%u", (unsigned)uid);
     return buf;
 }
 
 static const char *ls_group(gid_t gid, char *buf, size_t bufsz) {
+    static gid_t last_gid;
+    static const char *name;
+    static int cached;
     struct group *gr;
-    gr = getgrgid(gid);
-    if (gr && gr->gr_name) return gr->gr_name;
+
+    if (!cached || last_gid != gid) {
+        gr = getgrgid(gid);
+        name = gr ? gr->gr_name : NULL;
+        last_gid = gid;
+        cached = 1;
+    }
+    if (name) return name;
     snprintf(buf, bufsz, "%u", (unsigned)gid);
     return buf;
 }
@@ -95,20 +121,34 @@ static int compare(const void *left, const void *right) {
     a = left;
     b = right;
     r = 0;
-    if (order == 'S') r = (b->st->st_size > a->st->st_size) - (b->st->st_size < a->st->st_size);
-    if (order == 't') r = (b->st->st_mtime > a->st->st_mtime) - (b->st->st_mtime < a->st->st_mtime);
+    if (order == 'S') r = (b->info.st->st_size > a->info.st->st_size) -
+                        (b->info.st->st_size < a->info.st->st_size);
+    if (order == 't') r = (b->info.st->st_mtime > a->info.st->st_mtime) -
+                        (b->info.st->st_mtime < a->info.st->st_mtime);
     if (!r) r = strcmp(a->name, b->name);
     return reverse ? -r : r;
 }
 
-static void show(const char *dir, const char *name, const struct stat *st) {
-    char perms[11], size[32], date[32], user[32], group[32];
-    char *path, *link;
+static const char *ls_name_color(mode_t mode) {
+    if (S_ISDIR(mode)) return "\033[1;34m";
+    if (S_ISLNK(mode)) return "\033[1;36m";
+    if (S_ISREG(mode) && (mode & 0111)) return "\033[1;32m";
+    if (S_ISSOCK(mode)) return "\033[1;35m";
+    if (S_ISFIFO(mode) || S_ISCHR(mode) || S_ISBLK(mode)) return "\033[33m";
+    return NULL;
+}
 
+static void show(int fd, const char *name, const struct stat *st, mode_t mode) {
+    char perms[11], size[32], date[32], user[32], group[32];
+    char target[128], *link;
+    const char *style;
+    ssize_t length;
+
+    if (st) mode = st->st_mode;
     if (inode) printf("%lu ", (unsigned long)st->st_ino);
     if (format == 'l') {
         ls_perms(perms, st->st_mode);
-        ls_time(date, sizeof(date), st->st_mtime, time(NULL));
+        ls_time(date, sizeof(date), st->st_mtime, listing_time);
         if (human) ls_human(size, st->st_size);
         else snprintf(size, sizeof(size), "%lld", (long long)st->st_size);
         printf("%s %3lu ", perms, (unsigned long)st->st_nlink);
@@ -117,22 +157,29 @@ static void show(const char *dir, const char *name, const struct stat *st) {
                     ls_group(st->st_gid, group, sizeof(group)));
         printf("%8s %s ", size, date);
     }
+    style = color ? ls_name_color(mode) : NULL;
+    if (style) fputs(style, stdout);
     fputs(name, stdout);
+    if (style) fputs("\033[0m", stdout);
     if (classify) {
-        if (S_ISDIR(st->st_mode)) putchar('/');
+        if (S_ISDIR(mode)) putchar('/');
         else if (classify == 'F') {
-            if (S_ISLNK(st->st_mode)) putchar('@');
-            else if (S_ISFIFO(st->st_mode)) putchar('|');
-            else if (S_ISSOCK(st->st_mode)) putchar('=');
-            else if (S_ISREG(st->st_mode) && (st->st_mode & 0111)) putchar('*');
+            if (S_ISLNK(mode)) putchar('@');
+            else if (S_ISFIFO(mode)) putchar('|');
+            else if (S_ISSOCK(mode)) putchar('=');
+            else if (S_ISREG(mode) && (mode & 0111)) putchar('*');
         }
     }
-    if (format == 'l' && S_ISLNK(st->st_mode)) {
-        path = dir ? cu_join(dir, name) : strdup(name);
-        link = path ? cu_readlink(path) : NULL;
-        if (link) printf(" -> %s", link);
-        free(link);
-        free(path);
+    if (format == 'l' && S_ISLNK(mode)) {
+        length = readlinkat(fd, name, target, sizeof(target));
+        if (length >= 0 && (size_t)length < sizeof(target)) {
+            fputs(" -> ", stdout);
+            fwrite(target, 1, (size_t)length, stdout);
+        } else if (length >= 0) {
+            link = cu_readlinkat(fd, name);
+            if (link) printf(" -> %s", link);
+            free(link);
+        }
     }
 }
 
@@ -141,10 +188,12 @@ static int list_dir(const char *path, int header) {
     struct dirent *entry;
     ls_entry_t *list, *grown;
     struct stat *st;
+    struct stat colors;
     struct winsize window;
     size_t count, cap, width, cols, len, i, pending;
     unsigned long long total;
     int need, rc, dots, fd;
+    mode_t mode;
     char *child, size[32];
     const char *name;
 
@@ -167,8 +216,10 @@ static int list_dir(const char *path, int header) {
     need = format == 'l' || classify || inode || recursive || order == 'S' || order == 't';
     dots = all == 'a' ? 2 : 0;
     for (;;) {
-        if (dots) name = --dots ? "." : "..";
-        else {
+        if (dots) {
+            name = --dots ? "." : "..";
+            mode = S_IFDIR;
+        } else {
             errno = 0;
             entry = readdir(dir);
             if (!entry) {
@@ -180,6 +231,7 @@ static int list_dir(const char *path, int header) {
             }
             name = entry->d_name;
             if ((!all && *name == '.') || !strcmp(name, ".") || !strcmp(name, "..")) continue;
+            mode = DTTOIF(entry->d_type);
         }
         if (count == cap) {
             if (cap > SIZE_MAX / 2 / sizeof(*list)) goto nomem;
@@ -199,17 +251,21 @@ static int list_dir(const char *path, int header) {
                 continue;
             }
             total += st->st_blocks;
+        } else if (color && (!mode || S_ISREG(mode)) &&
+                   !fstatat(fd, name, &colors, AT_SYMLINK_NOFOLLOW)) {
+            mode = colors.st_mode;
         }
         list[count].name = strdup(name);
         if (!list[count].name) {
             free(st);
             goto nomem;
         }
-        list[count++].st = st;
+        if (need) list[count].info.st = st;
+        else list[count].info.mode = mode;
+        count++;
         len = strlen(name) + 2;
         if (len > width) width = len;
     }
-    closedir(dir);
     if (count && order != 'U') qsort(list, count, sizeof(*list), compare);
     if (format == 'l') {
         if (human) {
@@ -226,16 +282,18 @@ static int list_dir(const char *path, int header) {
     pending = 0;
     for (i = 0; i < count; i++) {
         name = list[i].name;
-        st = list[i].st;
-        show(path, name, st);
+        st = need ? list[i].info.st : NULL;
+        mode = need ? 0 : list[i].info.mode;
+        show(fd, name, st, mode);
         if ((i + 1) % cols == 0 || i + 1 == count) putchar('\n');
         else printf("%*s", (int)(width - strlen(name)), "");
         if (recursive && st && S_ISDIR(st->st_mode) && strcmp(name, ".") && strcmp(name, "..")) {
             list[pending].name = list[i].name;
-            list[pending++].st = NULL;
+            list[pending++].info.st = NULL;
         } else free(list[i].name);
         free(st);
     }
+    closedir(dir);
     count = pending;
     for (i = 0; i < count; i++) {
         child = cu_join(path, list[i].name);
@@ -256,7 +314,7 @@ nomem:
 done:
     for (i = 0; i < count; i++) {
         free(list[i].name);
-        free(list[i].st);
+        if (need) free(list[i].info.st);
     }
     free(list);
     return rc;
@@ -274,12 +332,15 @@ int cmd_ls(int argc, char **argv) {
         {"reverse", no_argument, NULL, 'r'},
         {"recursive", no_argument, NULL, 'R'},
         {"help", no_argument, NULL, 256},
+        {"color", optional_argument, NULL, 257},
         {0}
     };
     struct stat st;
-    int opt, rc, i;
+    const char *when = "auto";
+    int opt, rc, i, terminal;
 
-    format = isatty(1) ? 'C' : '1';
+    terminal = isatty(STDOUT_FILENO);
+    format = terminal ? 'C' : '1';
     while ((opt = getopt_long(argc, argv, "aAdlh1CniFprRStU", options, NULL)) != -1) {
         if (opt == 'a' || opt == 'A') all = opt;
         else if (opt == 'l' || opt == '1' || opt == 'C') format = opt;
@@ -293,6 +354,7 @@ int cmd_ls(int argc, char **argv) {
         else if (opt == 'r') reverse = 1;
         else if (opt == 'R') recursive = 1;
         else if (opt == 'S' || opt == 't' || opt == 'U') order = opt;
+        else if (opt == 257) when = optarg;
         else if (opt == 256) {
             puts("Usage: ls [OPTIONS] [FILE]...\n"
                  "List files and directory contents. The default is the current directory.\n"
@@ -313,12 +375,20 @@ int cmd_ls(int argc, char **argv) {
                  "  -t                     Sort by modification time, newest first\n"
                  "  -U                     Keep directory order\n"
                  "  -r, --reverse          Reverse the sort order\n"
+                 "  --color[=WHEN]         Color names (auto, always, or never)\n"
                  "  --help                 Show this help\n"
                  "\n"
                  "-F marks directories /, links @, executables *, pipes | and sockets =.");
             return 0;
         } else return 1;
     }
+    color = cu_color_mode(when, terminal);
+    if (color < 0) {
+        fprintf(stderr, "ls: invalid color mode '%s'\n", when);
+        return 1;
+    }
+    if (format == 'l') listing_time = time(NULL);
+    setvbuf(stdout, NULL, _IOFBF, BUFSIZ);
     rc = 0;
     for (i = optind; i < argc; i++) {
         if (lstat(argv[i], &st)) {
@@ -327,7 +397,7 @@ int cmd_ls(int argc, char **argv) {
         } else if (!dirs && S_ISDIR(st.st_mode)) {
             rc |= list_dir(argv[i], recursive || argc - optind > 1);
         } else {
-            show(NULL, argv[i], &st);
+            show(AT_FDCWD, argv[i], &st, 0);
             putchar('\n');
             printed = 1;
         }

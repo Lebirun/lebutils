@@ -1,11 +1,25 @@
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "cu.h"
 
 struct cu_cmd {
     const char *name;
     int (*fn)(int, char **);
 };
+
+int cu_color_mode(const char *when, int terminal) {
+    const char *term;
+    const char *no_color;
+
+    if (!when || !strcmp(when, "always")) return 1;
+    if (!strcmp(when, "never")) return 0;
+    if (strcmp(when, "auto")) return -1;
+    term = getenv("TERM");
+    no_color = getenv("NO_COLOR");
+    return terminal && term && *term && strcmp(term, "dumb") &&
+           (!no_color || !*no_color);
+}
 
 const char cu_name_lebu[] __attribute__((section(".text.hot.user"))) = "lebu";
 const char cu_name_lebu_bin[] __attribute__((section(".text.hot.user"))) = "lebu.bin";

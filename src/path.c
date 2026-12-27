@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +59,7 @@ char *cu_join(const char *dir, const char *name) {
     return result;
 }
 
-char *cu_readlink(const char *path) {
+char *cu_readlinkat(int dirfd, const char *path) {
     char *buf;
     size_t cap;
     ssize_t n;
@@ -66,7 +67,7 @@ char *cu_readlink(const char *path) {
     for (cap = 128; cap <= SIZE_MAX / 2; cap *= 2) {
         buf = malloc(cap + 1);
         if (!buf) return NULL;
-        n = readlink(path, buf, cap);
+        n = readlinkat(dirfd, path, buf, cap);
         if (n >= 0 && (size_t)n < cap) {
             buf[n] = '\0';
             return buf;
@@ -76,6 +77,10 @@ char *cu_readlink(const char *path) {
     }
     errno = ENOMEM;
     return NULL;
+}
+
+char *cu_readlink(const char *path) {
+    return cu_readlinkat(AT_FDCWD, path);
 }
 
 int cu_replace_link(const char *src, const char *dst, int symbolic) {

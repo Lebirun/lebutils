@@ -5,7 +5,45 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 #include "cu.h"
+
+static int literal_match(const char *line, const char *pattern, size_t length,
+                         int fold, regmatch_t *span) {
+    const char *match;
+
+    match = fold ? strcasestr(line, pattern) : strstr(line, pattern);
+    if (!match) return REG_NOMATCH;
+    span->rm_so = match - line;
+    span->rm_eo = span->rm_so + length;
+    return 0;
+}
+
+static void print_matches(const char *line, size_t len, regmatch_t span,
+                          const regex_t *regex, const char *pattern,
+                          size_t pattern_len, int fold, int exact) {
+    size_t cursor, offset, start, end;
+
+    cursor = offset = 0;
+    while (span.rm_so >= 0 && span.rm_eo >= span.rm_so &&
+           (size_t)span.rm_eo <= len - offset) {
+        start = offset + span.rm_so;
+        end = offset + span.rm_eo;
+        if (start != end) {
+            fwrite(line + cursor, 1, start - cursor, stdout);
+            fputs("\033[1;31m", stdout);
+            fwrite(line + start, 1, end - start, stdout);
+            fputs("\033[0m", stdout);
+            cursor = end;
+        }
+        if (exact || !line[end]) break;
+        offset = end + (start == end);
+        if (regex ? regexec(regex, line + offset, 1, &span, REG_NOTBOL) :
+                    literal_match(line + offset, pattern, pattern_len, fold, &span))
+            break;
+    }
+    fwrite(line + cursor, 1, len - cursor, stdout);
+}
 
 int cmd_grep(int argc, char **argv) {
     static const struct option options[] = {
@@ -22,13 +60,14 @@ int cmd_grep(int argc, char **argv) {
         {"basic-regexp", no_argument, NULL, 'G'},
         {"with-filename", no_argument, NULL, 'H'},
         {"no-filename", no_argument, NULL, 'N'},
+        {"color", optional_argument, NULL, 256},
         {0}
     };
     int fold, invert, numbers, counts, quiet, list, exact, names, mode;
-    int opt, i, matched, found, error, status;
-    const char *pattern, *path, *label;
+    int opt, i, matched, found, error, status, color;
+    const char *pattern, *path, *label, *when = "auto";
     char *line, message[128];
-    size_t cap, len, lineno, matches;
+    size_t cap, len, lineno, matches, pattern_len;
     ssize_t n;
     FILE *in;
     regex_t regex;
@@ -47,6 +86,7 @@ int cmd_grep(int argc, char **argv) {
         else if (opt == 'x') exact = 1;
         else if (opt == 'H' || opt == 'N') names = opt == 'H';
         else if (opt == 'F' || opt == 'E' || opt == 'G') mode = opt;
+        else if (opt == 256) when = optarg;
         else if (opt == 'h') {
             puts("Usage: grep [OPTIONS] PATTERN [FILE]...\n"
                  "Print matching lines. Read standard input for - or when no files are given.\n"
@@ -63,6 +103,7 @@ int cmd_grep(int argc, char **argv) {
                  "  -c, --count               Count selected lines per file\n"
                  "  -l, --files-with-matches  Print names of files with a selected line\n"
                  "  -q, --quiet               Stop at the first match without printing it\n"
+                 "  --color[=WHEN]            Highlight matches (auto, always, or never)\n"
                  "  -h, --help                Show this help\n"
                  "\n"
                  "Use -- before a pattern starting with -, as in grep -- -v file.txt\n"
@@ -78,6 +119,12 @@ int cmd_grep(int argc, char **argv) {
         return 2;
     }
     pattern = argv[optind++];
+    pattern_len = strlen(pattern);
+    color = cu_color_mode(when, isatty(STDOUT_FILENO));
+    if (color < 0) {
+        fprintf(stderr, "grep: invalid color mode '%s'\n", when);
+        return 2;
+    }
     if (mode != 'F') {
         status = regcomp(&regex, pattern, (mode == 'E' ? REG_EXTENDED : 0) |
                         (fold ? REG_ICASE : 0));
@@ -116,8 +163,10 @@ int cmd_grep(int argc, char **argv) {
                 matched = !status && (!exact || (!span.rm_so && (size_t)span.rm_eo == len));
             } else if (exact) {
                 matched = (fold ? strcasecmp(line, pattern) : strcmp(line, pattern)) == 0;
+                span.rm_so = 0;
+                span.rm_eo = pattern_len;
             } else {
-                matched = (fold ? strcasestr(line, pattern) : strstr(line, pattern)) != NULL;
+                matched = !literal_match(line, pattern, pattern_len, fold, &span);
             }
             if (matched == invert) continue;
             found = 1;
@@ -130,7 +179,10 @@ int cmd_grep(int argc, char **argv) {
             if (counts) continue;
             if (names) printf("%s:", label);
             if (numbers) printf("%zu:", lineno);
-            fwrite(line, 1, len, stdout);
+            if (color && !invert && (mode != 'F' || pattern_len))
+                print_matches(line, len, span, mode == 'F' ? NULL : &regex,
+                              pattern, pattern_len, fold, exact);
+            else fwrite(line, 1, len, stdout);
             if (putchar('\n') == EOF) break;
         }
         if (ferror(in) || (n < 0 && !feof(in))) {

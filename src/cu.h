@@ -224,6 +224,8 @@ int cmd_su(int argc, char **argv);
 
 char *cu_join(const char *dir, const char *name);
 char *cu_readlink(const char *path);
+char *cu_readlinkat(int dirfd, const char *path);
+int cu_color_mode(const char *when, int terminal);
 int cu_replace_link(const char *src, const char *dst, int symbolic);
 int cu_update_record(const char *path, const char *name, const char *hash);
 int cu_remove_tree(const char *path);
