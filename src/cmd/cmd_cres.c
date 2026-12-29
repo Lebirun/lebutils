@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,20 +24,23 @@ enum {
     CAP_FLAGS,
     CAP_REFRESH_RATE,
     CAP_MODE_COUNT,
-    CAP_RESERVED,
+    CAP_PALETTE_COLORS,
     CAP_FIRST_MODE = 16,
 };
 
 static void print_usage(void) {
-    puts("Usage: cres WIDTH HEIGHT [HZ]\n"
-         "       cres WIDTHxHEIGHT[@HZ]\n"
+    puts("Usage: cres WIDTH HEIGHT [HZ] [--bpp BPP]\n"
+         "       cres WIDTHxHEIGHT[@HZ] [--bpp BPP]\n"
          "       cres info\n"
          "Set the display resolution in pixels and optionally the refresh rate in Hz.\n"
          "\n"
+         "  -b, --bpp BPP Select 1 (monochrome), 4 (16 colors), 8 (256 colors),\n"
+         "                or a true-color depth of 15, 16, 24, or 32 bpp\n"
+         "                Palette modes use an 8-bit framebuffer\n"
          "  info, --info  Show the current display mode\n"
          "  -h, --help    Show this help\n"
          "\n"
-         "Example: cres 1024x768");
+         "Example: cres 1024x768 --bpp 8");
 }
 
 static int parse_positive(const char *input, const char *label, unsigned int limit, unsigned int *out) {
@@ -48,6 +52,24 @@ static int parse_positive(const char *input, const char *label, unsigned int lim
     }
     *out = (unsigned int)value;
     return 0;
+}
+
+static int parse_depth(const char *input, unsigned int *bpp) {
+    if (parse_positive(input, "color depth", 32, bpp)) return -1;
+
+    switch (*bpp) {
+        case 1:
+        case 4:
+        case 8:
+        case 15:
+        case 16:
+        case 24:
+        case 32:
+            return 0;
+        default:
+            fputs("Color depth must be 1, 4, 8, 15, 16, 24, or 32\n", stderr);
+            return -1;
+    }
 }
 
 static int run_info(void) {
@@ -69,6 +91,10 @@ static int run_info(void) {
     hw_h = caps[CAP_MAX_HEIGHT] ? caps[CAP_MAX_HEIGHT] : caps[CAP_CUR_HEIGHT];
 
     printf("Current resolution   : %ux%u @ %uHz\n", caps[CAP_CUR_WIDTH], caps[CAP_CUR_HEIGHT], caps[CAP_REFRESH_RATE]);
+    printf("Color depth          : %u bpp", caps[CAP_BPP]);
+    if (caps[CAP_PALETTE_COLORS])
+        printf(" (%u-color palette)", caps[CAP_PALETTE_COLORS]);
+    putchar('\n');
     printf("Text layout          : %u cols x %u rows (font %ux%u)\n", caps[CAP_COLS], caps[CAP_ROWS], font_w, font_h);
     printf("Hardware ceiling     : %ux%u (pitch %u bytes)\n", hw_w, hw_h, caps[CAP_MAX_PITCH]);
     printf("Framebuffer memory   : %u bytes\n", caps[CAP_VRAM_BYTES]);
@@ -87,10 +113,11 @@ static int run_info(void) {
 }
 
 int cmd_cres(int argc, char **argv) {
-    unsigned int width, height, refresh;
+    unsigned int width, height, refresh, bpp;
     unsigned int caps[64];
-    char *height_arg, *rate_arg, *mode;
-    int result;
+    const char *args[3], *height_arg, *rate_arg;
+    char *mode, *separator;
+    int i, count, result;
 
     if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage();
@@ -98,20 +125,40 @@ int cmd_cres(int argc, char **argv) {
     }
 
     if (argc == 2 && (!strcmp(argv[1], "info") || !strcmp(argv[1], "--info"))) return run_info();
-    if (argc > 4 || (argc == 2 && !strchr(argv[1], 'x'))) {
+    count = 0;
+    bpp = 0;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--bpp")) {
+            if (bpp || ++i == argc) {
+                print_usage();
+                return 1;
+            }
+            if (parse_depth(argv[i], &bpp)) return 1;
+        } else {
+            if (count == 3) {
+                print_usage();
+                return 1;
+            }
+            args[count++] = argv[i];
+        }
+    }
+
+    if (!count || (count == 1 && !strchr(args[0], 'x'))) {
         print_usage();
         return 1;
     }
-    mode = strdup(argv[1]);
+    mode = strdup(args[0]);
     if (!mode) return 1;
-    if (argc == 2) {
-        height_arg = strchr(mode, 'x');
-        *height_arg++ = '\0';
-        rate_arg = strchr(height_arg, '@');
-        if (rate_arg) *rate_arg++ = '\0';
+    if (count == 1) {
+        separator = strchr(mode, 'x');
+        *separator++ = '\0';
+        height_arg = separator;
+        separator = strchr(separator, '@');
+        if (separator) *separator++ = '\0';
+        rate_arg = separator;
     } else {
-        height_arg = argv[2];
-        rate_arg = argv[3];
+        height_arg = args[1];
+        rate_arg = count == 3 ? args[2] : NULL;
     }
     refresh = 60;
     result = parse_positive(mode, "width", MAX_DIMENSION, &width) ||
@@ -119,10 +166,14 @@ int cmd_cres(int argc, char **argv) {
              (rate_arg && parse_positive(rate_arg, "refresh rate", MAX_REFRESH_RATE, &refresh));
     free(mode);
     if (result) return 1;
-    printf("Setting resolution to %ux%u @ %uHz\n", width, height, refresh);
+    printf("Setting resolution to %ux%u @ %uHz", width, height, refresh);
+    if (bpp && bpp <= 8) printf(", %u-color palette", 1u << bpp);
+    else if (bpp) printf(", %u bpp", bpp);
+    putchar('\n');
     if (!fb_getcaps(caps, sizeof(caps) / sizeof(*caps)) && (caps[CAP_FLAGS] & 4u))
         puts("Cirrus VGA may have limited resolution support.");
-    result = fb_set_mode(width, height, refresh);
+    result = bpp ? fb_set_mode_bpp(width, height, refresh, bpp) :
+                   fb_set_mode(width, height, refresh);
 
     switch (result) {
         case 0:
@@ -142,8 +193,11 @@ int cmd_cres(int argc, char **argv) {
         case -6:
             fprintf(stderr, "Error: Internal framebuffer state invalid\n");
             return 1;
+        case -EOPNOTSUPP:
+            fprintf(stderr, "Error: Framebuffer does not support %ux%u with --bpp %u\n", width, height, bpp);
+            return 1;
         default:
-            fprintf(stderr, "Error: Failed to change resolution (error code: %d)\n", result);
+            fprintf(stderr, "Error: Failed to change display mode (error code: %d)\n", result);
             return 1;
     }
 }
